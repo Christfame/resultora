@@ -119,7 +119,13 @@ not set up yet — nothing crashes.
 3. **APIs & Services → OAuth consent screen**:
    - User type: **External**. Fill in the app name (Resultora) and
      your email where asked.
-   - Add the scopes Resultora asks for (below).
+   - App homepage URL: `https://resultora.christfame.workers.dev`
+   - Privacy policy URL:
+     `https://resultora.christfame.workers.dev/privacy`
+     (the Worker serves this page publicly, no login needed).
+   - Add the scopes Resultora asks for (below). If
+     `gmail.readonly` was added earlier, **remove it** from
+     Data access — Resultora no longer asks for it (see below).
    - **Test users**: add every Gmail your team will connect
      (up to 10 per member). In Testing status, only these test
      users can connect.
@@ -150,22 +156,38 @@ not set up yet — nothing crashes.
 | --- | --- |
 | `openid`, `email` | Know which Gmail was connected. |
 | `https://www.googleapis.com/auth/gmail.send` | Send email from that Gmail (test to self now; approved outreach later). |
-| `https://www.googleapis.com/auth/gmail.readonly` | Read replies to emails the app sent (later step). |
 
-**Honest Google limits while the consent screen is in Testing:**
+> **`gmail.readonly` was removed on purpose.** Reply-reading is not
+> built yet, and `gmail.readonly` is a Google **restricted** scope:
+> asking for it during verification can trigger a paid third-party
+> security assessment. Resultora therefore does not request it now.
+> Re-adding it later (to show replies) requires Google verification
+> first — do not re-add it to the consent screen or the code until
+> that verification step is done.
 
-- Google shows an **"unverified app" warning** during sign-in.
-  Team members tap **Advanced → Go to Resultora (unsafe)** to
-  continue. That is normal in Testing; it does not mean anything
-  is broken.
-- Only the **test users** you listed can connect. Anyone else is
-  refused by Google.
-- Refresh tokens for sensitive/restricted scopes (Gmail send/read
-  count) **expire after 7 days** in Testing status, so a connected
-  Gmail may need reconnecting about once a week until the app is
-  published and verified by Google. Resultora will say so plainly
-  and the member just taps Connect again.
-- Publishing + Google verification is a later step, before wider use.
+**Honest Google limits — the unverified-app warning:**
+
+- Google shows an **"unverified app" warning** during sign-in
+  until Google **verifies** Resultora. Publishing alone does not
+  remove the warning. Team members tap **Advanced → Go to
+  resultora.christfame.workers.dev (unsafe)** to continue, and
+  only when the developer email shown is the owner's and the
+  domain is exactly `resultora.christfame.workers.dev` — the
+  Gmail accounts page explains this in simple words. Never
+  continue for a different app name or domain.
+- While the consent screen is in **Testing**, only the **test
+  users** you listed can connect (anyone else is refused), and
+  refresh tokens **expire after 7 days**, so a connected Gmail
+  may need reconnecting about once a week.
+- When the owner approves, **publish the app (In production)** in
+  the consent screen. That removes the test-user-only limit
+  (unverified apps are capped at 100 users, plenty for a team
+  of 9) and the 7-day token expiry — but the warning stays
+  until Google verification passes.
+- Google verification (homepage + privacy policy above, a demo
+  video, and scope justification) is the step that removes the
+  warning. With only `gmail.send` requested, it should not need
+  the restricted-scope security assessment.
 
 
 ## Run locally
@@ -192,7 +214,13 @@ node tests/check.mjs
 - Members sign in to Gmail on **Google's own page**. Resultora never
   sees a Gmail password. OAuth state is random, hashed, tied to the
   member, single-use, and expires in 10 minutes.
-- Only replies to emails the app sent will be opened (later step).
+- Resultora does not request `gmail.readonly`, so it cannot read
+  any inbox email. When reply-reading is built later, only
+  replies to emails the app sent will be opened, and only after
+  Google verification for that scope.
+- The public privacy policy lives at `/privacy` on the Worker
+  (Google consent privacy policy URL:
+  `https://resultora.christfame.workers.dev/privacy`).
 - The Worker sets a same-origin Content-Security-Policy and other
   security headers, and serves only `public/` — the schema file and
   this README are not reachable from the web.

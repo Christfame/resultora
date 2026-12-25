@@ -183,7 +183,9 @@
         (signup
           ? 'Already have an account? <a href="#" data-action="auth-switch" data-mode="login">Log in</a>'
           : 'New to the team? <a href="#" data-action="auth-switch" data-mode="signup">Create account</a>') +
-      "</p>"
+      "</p>" +
+      '<p class="muted small" style="margin-top:14px">' +
+        '<a href="/privacy">Privacy policy</a> — what Resultora collects and why.</p>'
     );
   }
 
@@ -375,9 +377,19 @@
         ? rows
         : '<p class="muted">No Gmails connected yet.</p>') +
       connectBlock +
-      '<p class="muted small">You sign in on Google\'s own page. Resultora never sees your Gmail password. ' +
-      "Google may warn that the app is not verified yet — that is normal while the team is testing. " +
-      "When you start outreach, you will choose which Gmail sends it.</p>" +
+      '<div class="notice warn" role="status"><strong>About the Google warning:</strong> ' +
+      "you sign in on Google's own page, and Resultora never sees your Gmail password. " +
+      "Google may warn that the app is <strong>not verified yet</strong>. That warning is " +
+      "expected until Google finishes verifying Resultora — it does not mean anything is broken.<br><br>" +
+      "<strong>Only continue if BOTH of these are true:</strong><br>" +
+      "1. The developer email shown is the team owner's email.<br>" +
+      "2. It says <strong>“Go to resultora.christfame.workers.dev”</strong>.<br><br>" +
+      "If both are true, tap <strong>Advanced</strong>, then " +
+      "<strong>Go to resultora.christfame.workers.dev (unsafe)</strong>, then allow access. " +
+      "<strong>Never continue</strong> if the app name or website is different — " +
+      "that is a different app, not Resultora. Tap “Back to safety” instead.</div>" +
+      '<p class="muted small">When you start outreach, you will choose which Gmail sends it. ' +
+      'See the <a href="/privacy">privacy policy</a> for what Resultora collects and why.</p>' +
       '<p class="muted small">“Send test to myself” sends one email from that Gmail to that same Gmail only. ' +
       "It works even while Real sending is Off, and no business receives anything.</p></section>";
   }

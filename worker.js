@@ -54,15 +54,115 @@ const AUTH_WINDOW_MS = 15 * 60 * 1000;
 const OAUTH_STATE_MS = 10 * 60 * 1000; // Google sign-in link life
 const TEST_LIMIT = 5; // test emails per Gmail per hour
 const TEST_WINDOW_MS = 60 * 60 * 1000;
+// NOTE: gmail.readonly is deliberately NOT requested yet.
+// Reply-reading is not built, and readonly is a Google
+// "restricted" scope that can trigger a paid security
+// assessment during verification. Re-adding it later (for
+// reading replies) requires Google verification first.
 const GOOGLE_SCOPES = [
   "openid",
   "email",
   "https://www.googleapis.com/auth/gmail.send",
-  "https://www.googleapis.com/auth/gmail.readonly",
 ].join(" ");
 const GMAIL_NOT_SETUP =
   "Gmail connect is not set up yet. Owner: add the Google secrets " +
   "(GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, TOKEN_ENCRYPTION_KEY) to the Worker first.";
+
+// Public privacy policy (no login needed). This is the URL given
+// to Google on the OAuth consent screen:
+// https://resultora.christfame.workers.dev/privacy
+const PRIVACY_HTML = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Resultora — Privacy Policy</title>
+<meta name="description" content="Resultora helps a small team find real businesses, spot one thing each may be missing, and start a friendly, honest conversation by email. This page explains what data Resultora collects and why.">
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<main class="main">
+  <div class="brand"><span class="brand-mark">R</span><span>Resultora</span></div>
+  <h1>Privacy Policy</h1>
+  <p class="muted">Last updated: 25 December 2026</p>
+
+  <section class="card">
+    <h2>What Resultora is</h2>
+    <p>Resultora is a small team tool. It helps a team find real
+    businesses, research one real problem each business may have, and
+    start a friendly, honest conversation by email. A person reads and
+    approves every email before it is sent. Resultora is used only by
+    the team the owner approves — it is not open to the public.</p>
+  </section>
+
+  <section class="card">
+    <h2>What we collect</h2>
+    <ul>
+      <li><strong>Your Resultora account:</strong> your name and email
+      address, and a securely hashed password (we never store your
+      password itself).</li>
+      <li><strong>Connected Gmail accounts:</strong> the Gmail address
+      you choose to connect, and the Google sign-in token that lets
+      Resultora send email from that Gmail. Sign-in happens on
+      Google\'s own page — Resultora never sees your Gmail
+      password.</li>
+      <li><strong>Outreach records:</strong> the businesses the team
+      researches, the messages a person approved and sent, replies to
+      those emails, and the team\'s do-not-contact list.</li>
+    </ul>
+  </section>
+
+  <section class="card">
+    <h2>Why we collect it</h2>
+    <ul>
+      <li>To let approved team members log in and use Resultora.</li>
+      <li>To send only the emails a person has read and approved,
+      from the Gmail that person chose.</li>
+      <li>Later, to show replies to emails Resultora sent, so a
+      person can read, edit, and approve an answer. Resultora does
+      not read any other email in your inbox.</li>
+      <li>To respect stop requests: a business that says no is never
+      emailed again by the team.</li>
+    </ul>
+  </section>
+
+  <section class="card">
+    <h2>How we protect it</h2>
+    <ul>
+      <li>Google sign-in tokens are stored <strong>encrypted</strong>
+      (AES-GCM) on the server. They are never shown in the app and
+      never shared with other team members — not even the owner can
+      see or use another member\'s connected Gmails.</li>
+      <li>We <strong>never sell</strong> your data, and we do not use
+      it for advertising.</li>
+      <li>When you tap <strong>Disconnect</strong> for a Gmail,
+      Resultora deletes its stored token for that Gmail and asks
+      Google to revoke access. You can also remove Resultora\'s
+      access at any time in your Google Account security settings.</li>
+    </ul>
+  </section>
+
+  <section class="card">
+    <h2>Google user data</h2>
+    <p>Resultora\'s use and transfer of information received from
+    Google APIs adheres to the
+    <a href="https://developers.google.com/terms/api-services-user-data-policy">Google
+    API Services User Data Policy</a>, including the Limited Use
+    requirements. Google user data is used only to provide the
+    features described above, is never sold, and is never used for
+    advertising or to train general-purpose AI models.</p>
+  </section>
+
+  <section class="card">
+    <h2>Questions</h2>
+    <p>For privacy questions, or to ask for your account and data to
+    be deleted, contact the team owner who invited you to
+    Resultora.</p>
+    <p><a href="/">Back to Resultora</a></p>
+  </section>
+</main>
+</body>
+</html>`;
 
 const SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS users (
@@ -1105,6 +1205,16 @@ export default {
     } catch (err) {
       console.error("Resultora API error:", err && err.message);
       return fail(500, "Something went wrong. Please try again.");
+    }
+    // Public privacy policy for the Google consent screen.
+    if (url.pathname === "/privacy" || url.pathname === "/privacy/") {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return fail(405, "That action is not allowed.");
+      }
+      return withHeaders(new Response(
+        request.method === "HEAD" ? null : PRIVACY_HTML,
+        { headers: { "Content-Type": "text/html; charset=utf-8",
+                     "Cache-Control": "public, max-age=3600" } }));
     }
     // Everything else is the static app (public/). The assets
     // config in wrangler.toml falls back to index.html so the

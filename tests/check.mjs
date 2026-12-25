@@ -74,14 +74,32 @@ check("worker: CSP has no external origins",
   !/cdn\.jsdelivr|supabase\.co/.test(workerSrc));
 check("README: D1 free, no Supabase setup, owner first",
   /Cloudflare D1/.test(readme) && /owner account first/i.test(readme));
-check("worker: Google scopes + secret names + AES-GCM",
-  workerSrc.includes("gmail.send") && workerSrc.includes("gmail.readonly") &&
+check("worker: Google scopes (send only, NO readonly) + secret names + AES-GCM",
+  workerSrc.includes("gmail.send") &&
+  !workerSrc.includes("auth/gmail.readonly") &&
   workerSrc.includes("GOOGLE_CLIENT_ID") && workerSrc.includes("GOOGLE_CLIENT_SECRET") &&
   workerSrc.includes("TOKEN_ENCRYPTION_KEY") && workerSrc.includes("AES-GCM"));
 check("README: Google setup, redirect URI, test users, honest limits",
   readme.includes("https://resultora.christfame.workers.dev/api/gmail/callback") &&
   /test users/i.test(readme) && /unverified app/i.test(readme) &&
   /7 days/.test(readme) && readme.includes("wrangler secret put GOOGLE_CLIENT_SECRET"));
+check("README: readonly removed + verification note + privacy/homepage URLs",
+  /gmail\.readonly.*removed/i.test(readme) &&
+  /restricted/i.test(readme) && /security assessment/i.test(readme) &&
+  readme.includes("https://resultora.christfame.workers.dev/privacy") &&
+  /App homepage URL/.test(readme) && /In production/.test(readme));
+check("UI: privacy links on login + Gmail page, warning instructions",
+  (app.match(/href="\/privacy"/g) || []).length >= 2 &&
+  app.includes("About the Google warning") &&
+  app.includes("Go to resultora.christfame.workers.dev") &&
+  app.includes("Never continue") &&
+  app.includes("Back to safety"));
+check("worker: public /privacy page with Limited Use statement",
+  workerSrc.includes('url.pathname === "/privacy"') &&
+  workerSrc.includes("Privacy Policy") &&
+  workerSrc.includes("Limited Use") &&
+  workerSrc.includes("never sell") &&
+  workerSrc.includes("contact the team owner"));
 
 // --- no secrets anywhere ------------------------------------
 const allText = [app, index, workerSrc, wrangler, schema, readme].join("\n");
@@ -151,6 +169,18 @@ const page = await worker.fetch(new Request(base + "/"), env);
 check("worker serves app with security headers",
   page.status === 200 && page.res === undefined &&
   page.headers.get("X-Content-Type-Options") === "nosniff");
+const privacy = await worker.fetch(new Request(base + "/privacy"), env);
+const privacyHtml = await privacy.text();
+check("GET /privacy is public (no login) with policy content",
+  privacy.status === 200 &&
+  (privacy.headers.get("Content-Type") || "").includes("text/html") &&
+  privacyHtml.includes("Resultora") && privacyHtml.includes("Privacy Policy") &&
+  privacyHtml.includes("encrypted") && privacyHtml.includes("never sell") &&
+  privacyHtml.includes("Limited Use") &&
+  privacyHtml.includes("Disconnect") &&
+  privacyHtml.includes("the team owner"));
+check("POST /privacy is 405",
+  (await worker.fetch(new Request(base + "/privacy", { method: "POST" }), env)).status === 405);
 
 // Logged out
 check("me without login is 401", (await call("/api/me")).status === 401);
@@ -386,7 +416,7 @@ check("connect redirects to Google with offline consent + scopes",
   connectUrl.searchParams.get("access_type") === "offline" &&
   connectUrl.searchParams.get("prompt") === "consent select_account" &&
   connectUrl.searchParams.get("scope") ===
-    "openid email https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/gmail.readonly" &&
+    "openid email https://www.googleapis.com/auth/gmail.send" &&
   !!connect.state);
 
 // Pending member cannot connect.
