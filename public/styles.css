@@ -311,3 +311,20 @@ code {
   .btn { width: 100%; text-align: center; }
   .btn.small-btn { width: auto; }
 }
+
+/* Step 4: draft approval ticks + message editor */
+.check-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-weight: 600;
+  margin: 8px 0;
+  cursor: pointer;
+}
+.check-row input[type="checkbox"] {
+  width: 24px;
+  height: 24px;
+  flex: 0 0 auto;
+  accent-color: var(--green);
+}
+textarea { line-height: 1.5; resize: vertical; }

@@ -33,3 +33,11 @@ database_id = "4f3e5fed-6895-49fa-b3ad-aba0b50a4dbc"
 #   npx wrangler secret put TOKEN_ENCRYPTION_KEY
 # Never put secret values in this file or in the repo.
 # See README "Google setup for Gmail connect".
+
+# Optional: Workers AI for drafting messages from proven facts.
+# Without this binding Resultora uses its built-in draft writer,
+# so research still works. If deploying via the Cloudflare API
+# instead of wrangler, add an "ai" binding named AI to the Worker
+# metadata as well, and keep existing secret bindings.
+[ai]
+binding = "AI"

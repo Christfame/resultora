@@ -5,11 +5,15 @@ business may be missing, and start a friendly, honest conversation by
 email. Conversation comes first, never a sales pitch. The goal is to
 help businesses earn more in 2027 and after.
 
-**This is Step 3: accounts + Gmail connect.** The preview (made-up
-data) was approved first, then real accounts (Step 2). This step adds
-connecting each member's own Gmails with Google sign-in, plus a
-test email from a member's Gmail **to that same Gmail only**.
-**Nothing in this step can email a real business.**
+**This is Step 4: accounts + Gmail connect + business research.**
+The preview (made-up data) was approved first, then real accounts
+(Step 2), then Gmail connect (Step 3). This step adds research:
+pick a niche and city, find real businesses, check each one's own
+website, prove one real problem where possible, and draft a unique
+message for human approval. **Nothing in this step can email a
+real business** — approved drafts wait for the sending step. The
+only email the app can send is still a test from a member's Gmail
+**to that same Gmail only**.
 
 Everything runs on **Cloudflare's free plan** — Workers for hosting
 and the API, **Cloudflare D1** for the database. **No Supabase**, and
@@ -28,8 +32,14 @@ Cloudflare Worker (worker.js)
   -> /api/health, /api/signup, /api/login, /api/logout,
      /api/me, /api/team, /api/gmail-accounts,
      /api/gmail/connect, /api/gmail/callback,
-     /api/do-not-contact, /api/settings
+     /api/do-not-contact, /api/settings,
+     /api/ideas, /api/businesses, /api/research/run,
+     /api/drafts/:id (edit), /api/drafts/:id/approve|reject
   -> Google OAuth + Gmail API (server-side only)
+  -> OpenStreetMap (Nominatim + Overpass) + business websites
+     (research, server-side only, SSRF-guarded)
+  -> Workers AI if the AI binding exists (drafting only;
+     built-in draft writer otherwise)
 ```
 
 | File | What it is |
@@ -66,7 +76,8 @@ Cloudflare Worker (worker.js)
   are never taken from the browser, so nobody can promote themselves.
 - The do-not-contact list is **permanent**: approved members can read
   and add, but there is no update or delete.
-- **Real sending starts OFF.**
+- **Real sending starts OFF.** Even when the owner turns it On,
+  Step 4 research cannot send anything to a business.
 - Passwords are hashed with PBKDF2 and a per-user salt — never stored
   plain. Sessions use a random token in an HttpOnly cookie; only the
   token's SHA-256 hash is stored. Log-in errors are generic, and
@@ -83,6 +94,97 @@ account sees nothing until the owner approves it. If someone forgets
 their password, the owner removes them and they sign up again.
 Google sign-in also has testing-mode limits — see the Google setup
 section below.
+
+
+## Step 4: business research + approval queue
+
+**Source honesty:** businesses come from **OpenStreetMap** free open
+data for now (Nominatim finds the city, one Overpass request per run
+finds the businesses). Overture Maps places are published as large
+GeoParquet files on S3/Azure and are normally queried with
+DuckDB/Athena — there is no free live query API, and that does not
+fit inside a Cloudflare Worker request, so the **Overture pipeline
+(offline extract into D1) is the next step**. The source is labelled
+on every business and run. Lists are **never** copied from Google
+Maps, Yelp, LinkedIn or Facebook.
+
+How a run works:
+
+1. Pick one of the **53 niches** (grouped) or write **your own
+   niche**, a city and country, how many businesses
+   (5/10/20/50/100/500/1,000), and an optional need filter
+   (no website / not phone-friendly / outdated / no social links).
+   **One run researches up to 50 businesses** (Worker time limits);
+   larger counts run in batches of 50 and the app says so plainly.
+2. Each candidate is checked: no name, duplicate (team-wide, by
+   website domain or name+city), on the permanent do-not-contact
+   list, or no email and no website — each exclusion is counted
+   with its reason in the run summary (found / kept / left out).
+3. The business's **own website** (homepage + a linked contact page)
+   is checked with timeouts, capped size, and an SSRF guard (only
+   public http/https; localhost/private/metadata hosts and unsafe
+   redirects are never fetched): website missing or not opening, no
+   mobile viewport (not phone-friendly), no contact form and no
+   public email, no social links, no booking/order link where the
+   niche needs one, old copyright year.
+4. A public email is taken **only** from the business's website
+   (shown with the page and the words around it) or from the
+   open-data listing (labelled as such). **Emails are never guessed.**
+5. One problem per business. Proven = **"True detail"** with proof,
+   proof page and date checked. Nothing proven = **"General"** —
+   the draft only asks a question and the score can never pass 50.
+   Scores come with plain-English reasons; proven problems sort
+   first. **"Check first"** flags likely chains, several places with
+   one name, unconfirmed identity, or no email yet. Identity
+   confidence comes from name/city matching between listing and
+   website.
+6. Each kept business gets a **unique draft** built from its own
+   proven detail, city, niche and what it does (website
+   title/description): short, warm, simple English, cost framed
+   with "may", one easy closing question, no price/service
+   list/buy links/false praise, sign-off with the sender's first
+   name, business name/address, and the opt-out line
+   `Not interested? Reply "no thanks" and I won't write again.`
+   If the Workers AI binding (`AI`) exists, the model drafts from
+   the proven facts only under a strict prompt, with the built-in
+   draft writer as fallback if AI is absent, fails, or breaks the
+   rules. The fallback still varies by detail/niche/city/facts —
+   it is never a name-swap template.
+7. Drafts are editable. **Approve requires ticking still open,
+   independent, and right person** — enforced on the server.
+   Approved = **"Ready to send (sending step next)"**; nothing is
+   sent in this step, whatever Real sending says. Editing an
+   approved draft sends it back to draft. Businesses are
+   team-visible so two members never email the same business;
+   drafts belong to their creator — not even the owner can read or
+   edit another member's draft text. A stop-list entry added after
+   research still blocks approval.
+
+The **Ideas library** page lists every check/idea (sign to look
+for, what it may cost them, service that helps, one first
+question), all labelled **"Still testing"** until about 300 real
+emails show what works.
+
+**Deploy notes for Step 4:** no manual database migration — the
+Worker creates `research_runs`, `businesses` and `drafts` itself on
+the first API call (additive only). Optional: add the Workers AI
+binding (`[ai] binding = "AI"` in `wrangler.toml`, already added)
+for AI drafting; if deploying through the Cloudflare API instead of
+wrangler, add an `ai` binding named `AI` to the Worker metadata and
+keep the existing D1 + secret bindings. Without the AI binding,
+research and drafting still work with the built-in writer.
+`GET /api/health` reports `step: "4-research"`, `aiSetup`, and
+`researchSource`.
+
+**Honest limits:** OpenStreetMap coverage varies by city and niche —
+some niches (e.g. authors, backflow testing) are thin in OSM and
+may return few or no businesses until the Overture pipeline lands.
+Website checks read only the homepage and one contact page, so
+"no booking/social/contact" means "not found on the pages checked"
+(the proof says exactly that). One run researches at most 50
+businesses and may keep fewer after exclusions/need filtering.
+Reply-reading, sending, follow-ups, free check and reports are
+still later steps.
 
 ## Deploy (owner, in this order)
 
@@ -227,8 +329,9 @@ node tests/check.mjs
 
 ## Not built yet
 
-- Business research (Overture Maps first; never copied lists from
-  Google Maps, Yelp, LinkedIn or Facebook).
-- The niche AI agents, message drafting, sending, follow-ups
-  (3 / 7 / 14 days), reply handling, free check, reports, feedback.
+- The Overture Maps pipeline (offline extract into D1) to replace
+  or supplement OpenStreetMap research.
+- Sending approved drafts, follow-ups (3 / 7 / 14 days), reply
+  handling (needs Google verification for `gmail.readonly`), free
+  check, reports, feedback.
 - Pages for those exist in the menu, clearly labelled "soon".

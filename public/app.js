@@ -1,9 +1,9 @@
 // ============================================================
-// Resultora — Step 3: accounts + Gmail connect
+// Resultora — Step 4: accounts + Gmail connect + research
 // Sign up / log in, owner approval, team list, connect your own
 // Gmails on Google's page, send a test email to yourself, owner
-// switches. Research and outreach sending come in later steps.
-// Nothing here can email a real business.
+// switches, business research with unique drafts and approval.
+// Nothing here can email a real business yet.
 //
 // The app talks only to its own Worker API (/api/*, same origin),
 // backed by Cloudflare D1. All safety rules are enforced on the
@@ -38,6 +38,12 @@
     gmails: [],        // own gmail_accounts rows only
     gmailSetup: false, // Google secrets present on the server?
     busyGmail: null,   // gmail id with a test/disconnect running
+    businesses: [],    // team-visible researched businesses
+    runs: [],          // recent research runs
+    ideasData: null,   // niches + ideas library from /api/ideas
+    busyResearch: false,
+    researchForm: { niche: "Restaurants", own_niche: "", city: "",
+                    country: "", count: 10, need: "any" },
     page: "dashboard",
     authMode: "login", // or "signup"
     message: null,     // {kind: good|warn|error, text}
@@ -53,8 +59,8 @@
     { id: "gmails", label: "Gmail accounts" },
     { id: "team", label: "Team" },
     { id: "replies", label: "Replies", soon: true },
-    { id: "businesses", label: "Businesses", soon: true },
-    { id: "ideas", label: "Ideas library", soon: true },
+    { id: "businesses", label: "Businesses" },
+    { id: "ideas", label: "Ideas library" },
     { id: "freecheck", label: "Free check", soon: true },
     { id: "reports", label: "Reports", soon: true },
     { id: "settings", label: "Settings" },
@@ -64,8 +70,6 @@
 
   var SOON_TEXT = {
     replies: "When a business replies, the reply will come here. The AI will craft an answer, and you will approve, edit or reject it before anything is sent back.",
-    businesses: "Every business you contact will be listed here with its stage: contacted, talking, or client.",
-    ideas: "The ideas for all 53 niches will live here. Each idea has a sign to look for, what it may cost the business, the service that helps, and one first question.",
     freecheck: "A free one-page check for one business will be made here. A person reviews it before it goes out.",
     reports: "What was sent, who replied, and which ideas work best will be shown here.",
     feedback: "Tell the owner what you liked, what confused you, what is broken, and what is missing. This page comes in a later step.",
@@ -122,20 +126,26 @@
       state.settings = data.settings;
       state.gmailSetup = !!data.gmail_setup;
       if (state.profile && state.profile.status === "approved") {
-        return Promise.all([api("/api/team"), api("/api/gmail-accounts")])
+        return Promise.all([api("/api/team"), api("/api/gmail-accounts"),
+                            api("/api/businesses"), api("/api/ideas")])
           .then(function (results) {
             state.team = results[0].team || [];
             state.gmails = results[1].gmail_accounts || [];
             state.gmailSetup = !!results[1].gmail_setup;
+            state.businesses = results[2].businesses || [];
+            state.runs = results[2].runs || [];
+            state.ideasData = results[3];
           });
       }
       state.settings = null; state.team = []; state.gmails = [];
+      state.businesses = []; state.runs = []; state.ideasData = null;
       return null;
     }).then(render).catch(function (error) {
       // Not logged in yet is normal, not an error to shout about.
       if (/log in first/i.test(error.message)) {
         state.profile = null; state.settings = null;
         state.team = []; state.gmails = [];
+        state.businesses = []; state.runs = []; state.ideasData = null;
       } else {
         setMessage("error", friendlyError(error));
       }
@@ -250,11 +260,23 @@
     var approved = state.team.filter(function (m) { return m.status === "approved"; }).length;
     var pending = state.team.filter(function (m) { return m.status === "pending"; }).length;
     var connected = state.gmails.filter(function (g) { return g.status === "connected"; });
+    var myDrafts = state.businesses.filter(function (b) {
+      return b.draft && b.draft.mine && b.draft.status === "draft";
+    }).length;
+    var ready = state.businesses.filter(function (b) {
+      return b.draft && b.draft.status === "approved";
+    }).length;
     var nextStep = connected.length === 0
       ? "<strong>Next step:</strong> connect your first Gmail on the <strong>Gmail accounts</strong> page. You sign in on Google's own page."
       : connected.every(function (g) { return !g.last_test_at; })
         ? "<strong>Next step:</strong> send yourself a test email from the <strong>Gmail accounts</strong> page, so you can see the connection works."
-        : "<strong>Next step:</strong> pick a niche and start research. That comes in a later step of the build.";
+        : myDrafts > 0
+          ? "<strong>Next step:</strong> review your " + myDrafts +
+            " draft message(s) on the <strong>Businesses</strong> page. Tick still open, independent, right person, then approve."
+          : state.businesses.length === 0
+            ? "<strong>Next step:</strong> pick a niche and a city on the <strong>Businesses</strong> page and start research."
+            : "<strong>Next step:</strong> research more businesses, or wait for the sending step. " +
+              ready + " message(s) are approved and ready.";
 
     return "<h1>Hello, " + esc(firstName()) + "</h1>" +
       statusBadges() +
@@ -263,6 +285,8 @@
       '<div class="grid">' +
         '<section class="card"><div class="stat">' + approved + '</div><p class="muted">approved team members (of 9)</p></section>' +
         '<section class="card"><div class="stat">' + connected.length + ' / 10</div><p class="muted">your connected Gmails</p></section>' +
+        '<section class="card"><div class="stat">' + state.businesses.length + '</div><p class="muted">businesses researched by the team</p>' +
+        '<div class="btn-row"><button class="btn small-btn" data-action="nav" data-page="businesses">Open Businesses</button></div></section>' +
         (isOwner()
           ? '<section class="card"><div class="stat">' + pending + '</div><p class="muted">people waiting for your approval</p>' +
             (pending ? '<div class="btn-row"><button class="btn small-btn" data-action="nav" data-page="team">Review on Team page</button></div>' : "") +
@@ -286,7 +310,8 @@
        tested ? ["Done", "green"] : connected.length ? ["Do this now", "amber"] : ["After step 1", ""]],
       ["Reply to it", "Reply to the test email from your inbox.", ["Coming soon", ""]],
       ["See the reply in Resultora", "Your reply appears here, and the AI drafts an answer for your approval.", ["Coming soon", ""]],
-      ["Start outreach", "Pick a niche, choose which Gmail sends, approve each message, and warm up leads.", ["Coming soon", ""]],
+      ["Start outreach", "Pick a niche and city on the Businesses page, check each draft, tick still open / independent / right person, and approve. Sending comes in the next step.",
+       state.businesses.length ? ["Done", "green"] : ["Do this now", "amber"]],
     ];
     return "<h1>Start here</h1>" +
       '<p class="muted">Five small steps. Do them in order.</p>' +
@@ -297,7 +322,9 @@
           '<p class="muted">' + esc(s[1]) + "</p>" +
           (i < 2 && s[2][0] !== "Done"
             ? '<div class="btn-row"><button class="btn small-btn" data-action="nav" data-page="gmails">Open Gmail accounts</button></div>'
-            : "") +
+            : i === 4 && s[2][0] !== "Done"
+              ? '<div class="btn-row"><button class="btn small-btn" data-action="nav" data-page="businesses">Open Businesses</button></div>'
+              : "") +
           "</div>" +
           '<span class="badge ' + s[2][1] + '">' + esc(s[2][0]) + "</span>" +
           "</div></section>";
@@ -508,6 +535,209 @@
       '<p class="muted small">Each member\'s sent / reply numbers and all feedback will appear here in later steps.</p></section>';
   }
 
+
+  // ----------------------------------------------------------
+  // Step 4: Businesses (research + approval queue) and Ideas
+  // ----------------------------------------------------------
+
+  function nicheOptions(selected) {
+    var groups = (state.ideasData && state.ideasData.niche_groups) || [];
+    var html = groups.map(function (g) {
+      return '<optgroup label="' + esc(g.group) + '">' +
+        g.niches.map(function (n) {
+          return '<option value="' + esc(n) + '"' +
+            (selected === n ? " selected" : "") + ">" + esc(n) + "</option>";
+        }).join("") + "</optgroup>";
+    }).join("");
+    return html + '<option value="__own__"' +
+      (selected === "__own__" ? " selected" : "") +
+      ">Your own niche…</option>";
+  }
+
+  function runSummaryHtml(run) {
+    if (!run) return "";
+    var reasons = Object.keys(run.excluded_reasons || {}).map(function (k) {
+      return (run.excluded_labels[k] || k) + ": " + run.excluded_reasons[k];
+    });
+    return '<section class="card"><h2>Last research run</h2>' +
+      "<p><strong>" + esc(run.niche) + "</strong> in " + esc(run.city) +
+      (run.country ? ", " + esc(run.country) : "") +
+      ' <span class="badge">source: ' + esc(run.source) + "</span></p>" +
+      '<div class="grid">' +
+      '<div><div class="stat">' + run.found_count + '</div><p class="muted">found</p></div>' +
+      '<div><div class="stat">' + run.kept_count + '</div><p class="muted">kept</p></div>' +
+      '<div><div class="stat">' + run.excluded_count + '</div><p class="muted">left out</p></div>' +
+      "</div>" +
+      (reasons.length
+        ? '<p class="muted">Left out because — ' + esc(reasons.join("; ")) + ".</p>"
+        : "") +
+      (run.batch_note ? '<p class="muted">' + esc(run.batch_note) + "</p>" : "") +
+      (run.error ? '<p class="muted">' + esc(run.error) + "</p>" : "") +
+      "</section>";
+  }
+
+  function businessCard(b) {
+    var labelBadge = b.label === "True detail"
+      ? '<span class="badge green">True detail</span>'
+      : '<span class="badge amber">General</span>';
+    var draft = b.draft;
+    var draftHtml = "";
+    if (draft && draft.mine) {
+      var statusBadge = draft.status === "approved"
+        ? '<span class="badge green">Ready to send (sending step next)</span>'
+        : draft.status === "rejected"
+          ? '<span class="badge red">Rejected</span>'
+          : '<span class="badge">Draft — needs your approval</span>';
+      draftHtml =
+        '<hr style="border-color:var(--border)">' +
+        "<h3>Your draft message</h3><p>" + statusBadge + "</p>" +
+        '<label for="subject-' + draft.id + '">Subject</label>' +
+        '<input id="subject-' + draft.id + '" value="' + esc(draft.subject) + '">' +
+        '<label for="body-' + draft.id + '">Message (you can edit it)</label>' +
+        '<textarea id="body-' + draft.id + '" rows="10">' + esc(draft.body) + "</textarea>" +
+        '<p class="muted small">Before approving, tick all three:</p>' +
+        '<label class="check-row"><input type="checkbox" id="open-' + draft.id + '"' +
+          (draft.still_open ? " checked" : "") + "> Still open</label>" +
+        '<label class="check-row"><input type="checkbox" id="ind-' + draft.id + '"' +
+          (draft.independent ? " checked" : "") + "> Independent (not a big chain)</label>" +
+        '<label class="check-row"><input type="checkbox" id="right-' + draft.id + '"' +
+          (draft.right_person ? " checked" : "") + "> Right person</label>" +
+        '<div class="btn-row" style="margin-top:12px">' +
+        '<button class="btn small-btn secondary" data-action="draft-save" data-id="' + draft.id + '">Save draft</button>' +
+        '<button class="btn small-btn" data-action="draft-approve" data-id="' + draft.id + '">Approve</button>' +
+        '<button class="btn small-btn danger" data-action="draft-reject" data-id="' + draft.id + '">Reject</button>' +
+        "</div>" +
+        '<p class="muted small">Approving does not send anything yet. ' +
+        "Approved messages wait for the sending step.</p>";
+    } else if (draft) {
+      draftHtml = '<hr style="border-color:var(--border)">' +
+        '<p class="muted">Draft held by ' + esc(draft.owner_name || "a team member") +
+        " (" + esc(draft.status) + "). Only they can edit or approve it, " +
+        "so two people never email the same business.</p>";
+    }
+
+    return '<section class="card">' +
+      "<h2>" + esc(b.name) + "</h2>" +
+      "<p>" + labelBadge +
+      ' <span class="badge">score ' + b.score + "</span>" +
+      (b.check_first ? ' <span class="badge red">Check first</span>' : "") +
+      ' <span class="badge">' + esc(b.niche) + "</span>" +
+      ' <span class="badge">source: ' + esc(b.source) + "</span></p>" +
+      '<p class="muted">' + esc([b.address, b.city, b.country].filter(Boolean).join(", ")) +
+      (b.phone ? " · " + esc(b.phone) : "") + "</p>" +
+      (b.website
+        ? '<p>Website: <a href="' + esc(b.website) + '" target="_blank" rel="noopener noreferrer">' +
+          esc(b.website) + "</a></p>"
+        : '<p class="muted">No website listed.</p>') +
+      (b.email
+        ? "<p>Email: <strong>" + esc(b.email) + "</strong><br>" +
+          '<span class="muted small">' + esc(b.email_source) +
+          (b.email_proof_page ? " — " + esc(b.email_proof_page) : "") +
+          (b.email_proof_snippet ? '<br>“' + esc(b.email_proof_snippet) + '”' : "") +
+          "</span></p>"
+        : '<p class="muted">No public email found yet. We never guess an email.</p>') +
+      "<h3>" + esc(b.problem_title) + "</h3>" +
+      "<p>" + esc(b.problem_proof) + "</p>" +
+      (b.proof_page
+        ? '<p class="muted small">Proof page: ' + esc(b.proof_page) +
+          " · checked " + esc(gmailDate(b.checked_at)) + "</p>"
+        : '<p class="muted small">Checked ' + esc(gmailDate(b.checked_at)) + "</p>") +
+      (b.check_first && b.check_first_reason
+        ? '<p class="muted"><strong>Check first:</strong> ' + esc(b.check_first_reason) + "</p>"
+        : "") +
+      '<p class="muted small">Why this score: ' + esc((b.score_reasons || []).join(" ")) + "</p>" +
+      '<p class="muted small">Identity confidence: ' + esc(b.confidence) +
+      (b.creator_name ? " · found by " + esc(b.creator_name) : "") + "</p>" +
+      draftHtml +
+      "</section>";
+  }
+
+  function pageBusinesses() {
+    var f = state.researchForm;
+    var counts = [5, 10, 20, 50, 100, 500, 1000].map(function (n) {
+      return '<option value="' + n + '"' + (f.count === n ? " selected" : "") +
+        ">" + n.toLocaleString("en-GB") + " businesses</option>";
+    }).join("");
+    var needs = [
+      ["any", "Any need"],
+      ["no_website", "No website"],
+      ["not_phone_friendly", "Website not phone-friendly"],
+      ["outdated", "Outdated website"],
+      ["no_social", "No social media links"],
+    ].map(function (pair) {
+      return '<option value="' + pair[0] + '"' +
+        (f.need === pair[0] ? " selected" : "") + ">" + pair[1] + "</option>";
+    }).join("");
+
+    var sorted = state.businesses.slice().sort(function (a, b) {
+      var rank = function (x) {
+        return x.label === "True detail" ? 0 : 1;
+      };
+      return rank(a) - rank(b) || b.score - a.score;
+    });
+
+    return "<h1>Businesses</h1>" +
+      '<p class="muted">Pick a niche and a city. Resultora finds real businesses, ' +
+      "checks each one's own website, proves one real problem where it can, and writes " +
+      "a unique draft for your approval. Nothing is sent in this step.</p>" +
+      '<div class="notice warn" role="status"><strong>Where businesses come from:</strong> ' +
+      "free open data from <strong>OpenStreetMap</strong> for now. Overture Maps is the next " +
+      "pipeline step. We never copy lists from Google Maps, Yelp, LinkedIn or Facebook, " +
+      "and we never guess an email.</div>" +
+      '<section class="card"><h2>Start research</h2>' +
+      '<form id="research-form">' +
+      '<label for="research-niche">Niche</label>' +
+      '<select id="research-niche" name="niche">' + nicheOptions(f.niche) + "</select>" +
+      '<label for="research-own">Your own niche (only if you picked “Your own niche”)</label>' +
+      '<input id="research-own" name="own_niche" value="' + esc(f.own_niche) +
+        '" placeholder="e.g. wedding cake makers">' +
+      '<label for="research-city">City</label>' +
+      '<input id="research-city" name="city" value="' + esc(f.city) +
+        '" placeholder="e.g. Leeds" required>' +
+      '<label for="research-country">Country</label>' +
+      '<input id="research-country" name="country" value="' + esc(f.country) +
+        '" placeholder="e.g. United Kingdom">' +
+      '<label for="research-count">How many businesses?</label>' +
+      '<select id="research-count" name="count">' + counts + "</select>" +
+      '<p class="muted small">One run researches up to 50 businesses. ' +
+      "Larger counts run in batches of 50 — run research again for the next batch.</p>" +
+      '<label for="research-need">Need to look for</label>' +
+      '<select id="research-need" name="need">' + needs + "</select>" +
+      '<button class="btn" type="submit" ' + (state.busyResearch ? "disabled" : "") + ">" +
+      (state.busyResearch
+        ? "Researching… checking each website, please wait"
+        : "Start research") + "</button>" +
+      "</form></section>" +
+      runSummaryHtml(state.runs[0]) +
+      "<h2>Businesses found (" + sorted.length + ")</h2>" +
+      (sorted.length
+        ? sorted.map(businessCard).join("")
+        : '<section class="card"><p class="muted">No businesses yet. ' +
+          "Start research above and they will appear here with a draft message each.</p></section>");
+  }
+
+  function pageIdeas() {
+    var data = state.ideasData || { ideas: [], niche_count: 53 };
+    var cards = data.ideas.map(function (idea) {
+      return '<section class="card">' +
+        "<h2>" + esc(idea.title) + "</h2>" +
+        '<p><span class="badge amber">Still testing</span> ' +
+        '<span class="badge">' +
+        (idea.niches === "booking"
+          ? "Niches where booking matters"
+          : "All " + data.niche_count + " niches") + "</span></p>" +
+        "<p><strong>Sign to look for:</strong> " + esc(idea.sign) + "</p>" +
+        "<p><strong>What it may cost them:</strong> " + esc(idea.cost) + "</p>" +
+        "<p><strong>Service that helps:</strong> " + esc(idea.service) + "</p>" +
+        "<p><strong>One first question:</strong> " + esc(idea.question) + "</p>" +
+        "</section>";
+    }).join("");
+    return "<h1>Ideas library</h1>" +
+      '<p class="muted">One idea per business. A proven problem (“True detail”) always ' +
+      "comes before a general question. Every idea is <strong>Still testing</strong> until " +
+      "about 300 real emails show which ideas get interested replies.</p>" + cards;
+  }
+
   function pageSoon(id) {
     var page = PAGES.filter(function (p) { return p.id === id; })[0];
     return "<h1>" + esc(page ? page.label : "Coming soon") + "</h1>" +
@@ -523,6 +753,8 @@
       case "starthere": body = pageStartHere(); break;
       case "gmails": body = pageGmails(); break;
       case "team": body = pageTeam(); break;
+      case "businesses": body = pageBusinesses(); break;
+      case "ideas": body = pageIdeas(); break;
       case "settings": body = pageSettings(); break;
       case "mypage": body = isOwner() ? pageMyPage() : pageDashboard(); break;
       default: body = pageSoon(state.page);
@@ -611,6 +843,53 @@
       return;
     }
 
+    if (form.id === "research-form") {
+      var own = form.niche.value === "__own__";
+      state.researchForm = {
+        niche: form.niche.value,
+        own_niche: form.own_niche.value.trim(),
+        city: form.city.value.trim(),
+        country: form.country.value.trim(),
+        count: parseInt(form.count.value, 10),
+        need: form.need.value,
+      };
+      if (own && !state.researchForm.own_niche) {
+        setMessage("warn", "Please write your own niche, or pick one from the list.");
+        render(); return;
+      }
+      if (!state.researchForm.city) {
+        setMessage("warn", "Please write a city to search in.");
+        render(); return;
+      }
+      state.busyResearch = true; setMessage(null); render();
+      api("/api/research/run", {
+        method: "POST",
+        body: {
+          niche: own ? "" : state.researchForm.niche,
+          own_niche: own ? state.researchForm.own_niche : "",
+          city: state.researchForm.city,
+          country: state.researchForm.country,
+          count: state.researchForm.count,
+          need: state.researchForm.need,
+        },
+      }).then(function (data) {
+        state.busyResearch = false;
+        state.businesses = data.businesses || [];
+        state.runs = data.runs || [];
+        setMessage("good",
+          "Research done: found " + data.run.found_count +
+          ", kept " + data.run.kept_count +
+          ", left out " + data.run.excluded_count +
+          ". Review each draft below — nothing has been sent.");
+        render();
+      }).catch(function (error) {
+        state.busyResearch = false;
+        setMessage("error", friendlyError(error));
+        render();
+      });
+      return;
+    }
+
     if (form.id === "business-form") {
       updateSettings({
         business_name: form.business_name.value.trim(),
@@ -639,6 +918,7 @@
       api("/api/logout", { method: "POST" }).catch(function () {}).then(function () {
         state.profile = null;
         state.settings = null; state.team = []; state.gmails = [];
+        state.businesses = []; state.runs = []; state.ideasData = null;
         state.page = "dashboard";
         setMessage("good", "You are logged out.");
         render();
@@ -695,6 +975,47 @@
             render();
           });
       }
+    } else if (action === "draft-save" || action === "draft-approve" ||
+               action === "draft-reject") {
+      var draftId = el.getAttribute("data-id");
+      var read = function (prefix) {
+        var node = document.getElementById(prefix + draftId);
+        return node || {};
+      };
+      var payload = {
+        subject: read("subject-").value || "",
+        body: read("body-").value || "",
+        still_open: !!read("open-").checked,
+        independent: !!read("ind-").checked,
+        right_person: !!read("right-").checked,
+      };
+      if (action === "draft-approve" &&
+          !(payload.still_open && payload.independent && payload.right_person)) {
+        setMessage("warn",
+          "Before approving, tick all three: still open, independent, and right person.");
+        render(); return;
+      }
+      if (action === "draft-reject" &&
+          !window.confirm("Reject this draft? The business stays on the team list so nobody else emails it.")) {
+        return;
+      }
+      var request = action === "draft-save"
+        ? api("/api/drafts/" + encodeURIComponent(draftId),
+              { method: "PATCH", body: payload })
+        : api("/api/drafts/" + encodeURIComponent(draftId) + "/" +
+              (action === "draft-approve" ? "approve" : "reject"),
+              { method: "POST", body: payload });
+      request.then(function (data) {
+        state.businesses = data.businesses || state.businesses;
+        state.runs = data.runs || state.runs;
+        setMessage("good", action === "draft-approve"
+          ? (data.message || "Approved. Ready to send (sending step next).")
+          : action === "draft-reject" ? "Draft rejected." : "Draft saved.");
+        render();
+      }).catch(function (error) {
+        setMessage("error", friendlyError(error));
+        render();
+      });
     } else if (action === "copy-link") {
       var input = document.getElementById("team-link");
       var done = function () { setMessage("good", "Team link copied."); render(); };

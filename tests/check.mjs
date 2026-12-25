@@ -1,4 +1,4 @@
-// Resultora Step 3 local checks (accounts + Gmail connect).
+// Resultora Step 4 local checks (accounts + Gmail + research).
 // Google is faked with a stub fetch — no real Google calls.
 // Run: node tests/check.mjs
 // Static checks + real API behaviour tests against a fake
@@ -537,6 +537,337 @@ check("disconnect revokes + wipes token",
 check("test after disconnect refused",
   (await call(`/api/gmail-accounts/${ownerGmailId}/test`,
     { method: "POST", cookie: relogin.cookie })).status === 400);
+
+
+// --- Step 4 research, source + websites faked -----------------
+// No live network: Nominatim, Overpass and business websites are
+// all mocked. Google mock above stays for Gmail routes.
+check("static: Businesses + Ideas pages are real (not soon)",
+  app.includes('{ id: "businesses", label: "Businesses" }') &&
+  app.includes('{ id: "ideas", label: "Ideas library" }') &&
+  app.includes("Start research") && app.includes("True detail") &&
+  app.includes("Check first") && app.includes("Still testing"));
+check("static: UI honest about OpenStreetMap source + batches of 50",
+  app.includes("OpenStreetMap") && app.includes("batches of 50") &&
+  app.includes("never guess an email"));
+check("static: worker has all 53 niches + SSRF guard + opt-out",
+  ["Restaurants", "Cafés", "Short-term rentals", "Home care agencies",
+   "Backflow testing companies", "Commercial refrigeration companies",
+   "Churches", "Online stores"].every((n) => workerSrc.includes('"' + n + '"')) &&
+  workerSrc.includes("metadata.google.internal") &&
+  workerSrc.includes("169") &&
+  workerSrc.includes("no thanks"));
+check("schema: research tables + dedupe index",
+  schema.includes("research_runs") && schema.includes("businesses_key_idx") &&
+  schema.includes("CREATE TABLE IF NOT EXISTS drafts"));
+check("wrangler: optional AI binding documented",
+  wrangler.includes("[ai]") && wrangler.includes('binding = "AI"'));
+
+const googleFetch = globalThis.fetch;
+const fetchedUrls = [];
+let lastCity = "";
+let lastOverpassQuery = "";
+const year = new Date().getFullYear();
+const el = (id, tags) => ({ type: "node", id, tags });
+const citySets = {
+  Leeds: [
+    el(1, { name: "Alpha Eats", amenity: "restaurant",
+      website: "https://alpha.example/", phone: "0113 496 0001",
+      "addr:street": "High Street", "addr:city": "Leeds" }),
+    el(2, { name: "Beta Bites", amenity: "restaurant",
+      website: "https://beta.example/", "addr:city": "Leeds" }),
+    el(3, { name: "Alpha Eats Two", amenity: "restaurant",
+      website: "https://alpha.example/menu", "addr:city": "Leeds" }),
+    el(4, { amenity: "restaurant", website: "https://noname.example/" }),
+    el(5, { name: "Stop Cafe", amenity: "restaurant",
+      website: "https://stop.example/", email: "stop@business.example" }),
+    el(6, { name: "No Web Noodles", amenity: "restaurant",
+      email: "orders@noweb.example", "addr:city": "Leeds" }),
+    el(7, { name: "Ghost Grill", amenity: "restaurant" }),
+    el(8, { name: "Private Diner", amenity: "restaurant",
+      website: "http://127.0.0.1:8080/admin", email: "hi@private.example" }),
+  ],
+  York: [
+    el(11, { name: "Member Cafe", amenity: "cafe",
+      website: "https://membercafe.example/", "addr:city": "York" }),
+  ],
+  Hull: [
+    el(21, { name: "Webby Diner", amenity: "restaurant",
+      website: "https://webby.example/", "addr:city": "Hull" }),
+    el(22, { name: "Hull Noodles", amenity: "restaurant",
+      email: "hello@hullnoodles.example", "addr:city": "Hull" }),
+  ],
+  Bath: [
+    el(31, { name: "Bath Buns", shop: "bakery",
+      email: "buns@bathbuns.example", "addr:city": "Bath" }),
+  ],
+  Kent: [
+    el(41, { name: "Kent Cakes", shop: "bakery",
+      email: "cakes@kentcakes.example", "addr:city": "Kent" }),
+  ],
+  Bristol: [
+    el(51, { name: "Bristol Wedding Cakes", craft: "caterer",
+      email: "hello@bristolcakes.example", "addr:city": "Bristol" }),
+  ],
+};
+const sitePages = {
+  "alpha.example/": `<html><head><title>Alpha Eats Leeds</title>
+    <meta name="description" content="We serve fresh Nigerian food in Leeds">
+    </head><body><h1>Alpha Eats</h1><p>Fresh food daily.</p>
+    <a href="/contact">Contact us</a><p>Copyright 2019 Alpha Eats</p></body></html>`,
+  "alpha.example/contact": `<html><head><title>Contact Alpha Eats</title></head>
+    <body><p>Write to hello@alpha.example and we will reply soon.</p></body></html>`,
+  "beta.example/": `<html><head><title>Beta Bites Leeds</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="description" content="Beta Bites restaurant in Leeds">
+    </head><body><h1>Beta Bites</h1>
+    <a href="https://facebook.com/betabites">Facebook</a>
+    <a href="/book">Book a table</a>
+    <form action="/enquire"><input name="q"></form>
+    <p>Email reservations@beta.example for parties.</p>
+    <p>Copyright ${year} Beta Bites</p></body></html>`,
+  "membercafe.example/": `<html><head><title>Member Cafe York</title></head>
+    <body><h1>Member Cafe</h1><p>hello@membercafe.example</p></body></html>`,
+  "webby.example/": `<html><head><title>Webby Diner Hull</title>
+    <meta name="viewport" content="width=device-width">
+    </head><body><form></form><p>hi@webby.example</p>
+    <a href="https://instagram.com/webby">Instagram</a>
+    <p>Copyright ${year}</p></body></html>`,
+};
+globalThis.fetch = async (input, init = {}) => {
+  const url = String(input);
+  fetchedUrls.push(url);
+  const jsonRes = (body, status = 200) => new Response(JSON.stringify(body),
+    { status, headers: { "Content-Type": "application/json" } });
+  if (url.startsWith("https://nominatim.openstreetmap.org/")) {
+    const q = decodeURIComponent(new URL(url).searchParams.get("q") || "");
+    lastCity = Object.keys(citySets).find((c) => q.includes(c)) || "";
+    if (q.includes("Failtown")) return jsonRes({ error: "boom" }, 500);
+    if (q.includes("Nowhereville")) return jsonRes([]);
+    return jsonRes([{ lat: "53.8", lon: "-1.55",
+      boundingbox: ["53.7", "53.9", "-1.65", "-1.45"] }]);
+  }
+  if (url === "https://overpass-api.de/api/interpreter") {
+    lastOverpassQuery = decodeURIComponent(
+      String(init.body).replace(/^data=/, ""));
+    return jsonRes({ elements: citySets[lastCity] || [] });
+  }
+  const parsed = new URL(url);
+  const page = sitePages[parsed.hostname + parsed.pathname];
+  if (page) {
+    return new Response(page,
+      { status: 200, headers: { "Content-Type": "text/html" } });
+  }
+  if (url.includes("googleapis.com") || url.includes("google.com")) {
+    return googleFetch(input, init);
+  }
+  return new Response("not found", { status: 404 });
+};
+
+// Ideas + niche list
+const ideasRes = await call("/api/ideas", { cookie: relogin.cookie });
+check("ideas endpoint: 53 niches grouped, ideas still testing",
+  ideasRes.status === 200 && ideasRes.data.niche_count === 53 &&
+  ideasRes.data.niche_groups.length === 10 &&
+  ideasRes.data.ideas.every((i) => i.status === "Still testing") &&
+  ideasRes.data.ideas.some((i) => i.id === "no_website" && i.question));
+check("pending member blocked from research/businesses/ideas",
+  (await call("/api/businesses", { cookie: pendingLogin.cookie })).status === 403 &&
+  (await call("/api/ideas", { cookie: pendingLogin.cookie })).status === 403 &&
+  (await call("/api/research/run", { method: "POST",
+    cookie: pendingLogin.cookie,
+    body: { niche: "Restaurants", city: "Leeds", count: 5 } })).status === 403);
+check("research validation: bad niche / bad count / no city",
+  (await call("/api/research/run", { method: "POST", cookie: relogin.cookie,
+    body: { niche: "Spaceships", city: "Leeds", count: 5 } })).status === 400 &&
+  (await call("/api/research/run", { method: "POST", cookie: relogin.cookie,
+    body: { niche: "Restaurants", city: "Leeds", count: 7 } })).status === 400 &&
+  (await call("/api/research/run", { method: "POST", cookie: relogin.cookie,
+    body: { niche: "Restaurants", city: "", count: 5 } })).status === 400);
+
+// Main run: Leeds restaurants
+const run = await call("/api/research/run", { method: "POST",
+  cookie: relogin.cookie,
+  body: { niche: "Restaurants", city: "Leeds", country: "United Kingdom",
+          count: 10, need: "any" } });
+check("research run maps niche to OSM tags (amenity=restaurant)",
+  run.status === 200 && lastOverpassQuery.includes('["amenity"="restaurant"]'));
+check("run summary: found 8, kept 4, excluded 4 with reasons",
+  run.data.run.found_count === 8 && run.data.run.kept_count === 4 &&
+  run.data.run.excluded_count === 4 &&
+  run.data.run.excluded_reasons.duplicate === 1 &&
+  run.data.run.excluded_reasons.no_name === 1 &&
+  run.data.run.excluded_reasons.do_not_contact === 1 &&
+  run.data.run.excluded_reasons.no_contact === 1 &&
+  run.data.run.source === "OpenStreetMap");
+const byName = Object.fromEntries(
+  run.data.businesses.map((b) => [b.name, b]));
+const alpha = byName["Alpha Eats"], beta = byName["Beta Bites"],
+      noweb = byName["No Web Noodles"], priv = byName["Private Diner"];
+check("stop-listed + duplicate + no-contact businesses never kept",
+  !byName["Stop Cafe"] && !byName["Alpha Eats Two"] && !byName["Ghost Grill"]);
+check("Alpha: True detail, phone problem, email proof from contact page",
+  alpha.label === "True detail" && alpha.problem_id === "not_phone_friendly" &&
+  alpha.email === "hello@alpha.example" &&
+  alpha.email_source === "Found on the business website" &&
+  alpha.email_proof_page === "https://alpha.example/contact" &&
+  alpha.email_proof_snippet.includes("hello@alpha.example") &&
+  alpha.problem_proof.includes("viewport") && !!alpha.checked_at &&
+  alpha.score > 50 && alpha.score_reasons.length >= 2);
+check("Beta: General, score capped at 50, draft only asks a question",
+  beta.label === "General" && beta.score <= 50 &&
+  beta.draft.body.includes("?") &&
+  !/not set up for phones|could not find a website/i.test(beta.draft.body));
+check("No Web: True detail no-website, email labelled from open data",
+  noweb.label === "True detail" && noweb.problem_id === "no_website" &&
+  noweb.email === "orders@noweb.example" &&
+  /open-data listing/.test(noweb.email_source));
+check("SSRF guard: private-IP website never fetched, kept as website-down",
+  priv.problem_id === "website_down" && priv.check_first === true &&
+  !fetchedUrls.some((u) => u.includes("127.0.0.1")));
+check("drafts unique per business, specific detail, opt-out, sign-off",
+  alpha.draft.body !== noweb.draft.body &&
+  alpha.draft.body.includes("not set up for phones") &&
+  noweb.draft.body.includes("could not find a website") &&
+  alpha.draft.body.includes("Leeds") && noweb.draft.body.includes("Leeds") &&
+  alpha.draft.body.includes('Reply "no thanks"') &&
+  alpha.draft.body.includes("Owner") &&
+  !/https?:\/\/|\$\d|£\d/.test(alpha.draft.body) &&
+  alpha.draft.status === "draft");
+
+// 3-tick enforcement + approval = ready, nothing sent
+const alphaDraftId = alpha.draft.id;
+check("approve without all 3 ticks refused",
+  (await call(`/api/drafts/${alphaDraftId}/approve`, { method: "POST",
+    cookie: relogin.cookie,
+    body: { still_open: true, independent: true, right_person: false } }))
+    .status === 400);
+const approvedDraft = await call(`/api/drafts/${alphaDraftId}/approve`,
+  { method: "POST", cookie: relogin.cookie,
+    body: { still_open: true, independent: true, right_person: true } });
+check("approve with 3 ticks = approved, ready-to-send message",
+  approvedDraft.status === 200 &&
+  /Ready to send \(sending step next\)/.test(approvedDraft.data.message) &&
+  approvedDraft.data.businesses.find((b) => b.name === "Alpha Eats")
+    .draft.status === "approved" && google.sent.length === 1);
+const edited = await call(`/api/drafts/${alphaDraftId}`,
+  { method: "PATCH", cookie: relogin.cookie,
+    body: { body: alpha.draft.body + "\n\nOne more line." } });
+check("editing an approved draft sends it back to draft",
+  edited.data.businesses.find((b) => b.name === "Alpha Eats")
+    .draft.status === "draft");
+await call(`/api/drafts/${alphaDraftId}/approve`, { method: "POST",
+  cookie: relogin.cookie,
+  body: { still_open: true, independent: true, right_person: true } });
+
+// Draft ownership: member sees business, not owner's draft text
+const memberView = await call("/api/businesses", { cookie: member.cookie });
+const alphaForMember = memberView.data.businesses
+  .find((b) => b.name === "Alpha Eats");
+check("business team-visible, draft text private to creator",
+  !!alphaForMember && alphaForMember.draft.mine === false &&
+  alphaForMember.draft.body === "" &&
+  alphaForMember.draft.owner_name === "Owner One");
+check("member cannot edit/approve owner's draft (404)",
+  (await call(`/api/drafts/${alphaDraftId}`, { method: "PATCH",
+    cookie: member.cookie, body: { body: "hacked" } })).status === 404 &&
+  (await call(`/api/drafts/${alphaDraftId}/approve`, { method: "POST",
+    cookie: member.cookie,
+    body: { still_open: true, independent: true, right_person: true } }))
+    .status === 404);
+
+// Member's own run; owner cannot edit member's draft
+const memberRun = await call("/api/research/run", { method: "POST",
+  cookie: member.cookie,
+  body: { niche: "Cafés", city: "York", country: "United Kingdom", count: 5 } });
+const memberCafe = memberRun.data.businesses
+  .find((b) => b.name === "Member Cafe");
+check("member research run works (amenity=cafe), draft is theirs",
+  memberRun.status === 200 &&
+  lastOverpassQuery.includes('["amenity"="cafe"]') &&
+  memberCafe.draft.mine === true &&
+  memberCafe.email === "hello@membercafe.example");
+check("owner cannot edit member's draft (404)",
+  (await call(`/api/drafts/${memberCafe.draft.id}`, { method: "PATCH",
+    cookie: relogin.cookie, body: { body: "owner edit" } })).status === 404);
+const rejected = await call(`/api/drafts/${memberCafe.draft.id}/reject`,
+  { method: "POST", cookie: member.cookie, body: {} });
+check("creator can reject own draft",
+  rejected.data.businesses.find((b) => b.name === "Member Cafe")
+    .draft.status === "rejected");
+
+// Need filter
+const needRun = await call("/api/research/run", { method: "POST",
+  cookie: relogin.cookie,
+  body: { niche: "Restaurants", city: "Hull", count: 5, need: "no_website" } });
+check("need filter: only no-website kept, other excluded with reason",
+  needRun.data.run.kept_count === 1 &&
+  needRun.data.run.excluded_reasons.does_not_match_need === 1 &&
+  needRun.data.businesses.some((b) => b.name === "Hull Noodles") &&
+  !needRun.data.businesses.some((b) => b.name === "Webby Diner"));
+
+// Own niche
+const ownRun = await call("/api/research/run", { method: "POST",
+  cookie: relogin.cookie,
+  body: { own_niche: "wedding cake makers", city: "Bristol", count: 5 } });
+check("own niche searches by name/tags, kept with draft",
+  ownRun.status === 200 && lastOverpassQuery.includes("wedding.*cake") &&
+  ownRun.data.businesses.some((b) => b.name === "Bristol Wedding Cakes" &&
+    b.niche === "wedding cake makers"));
+
+// AI drafting when env.AI exists; fallback when it fails
+env.AI = { run: async () => ({ response:
+  "Hello Bath Buns team, I help bakeries in Bath get more orders online. " +
+  "I could not find a website for you. That may mean new customers cannot " +
+  "check you first. Where do your customers find you today?" }) };
+const aiRun = await call("/api/research/run", { method: "POST",
+  cookie: relogin.cookie,
+  body: { niche: "Bakeries", city: "Bath", count: 5 } });
+const bathBuns = aiRun.data.businesses.find((b) => b.name === "Bath Buns");
+check("Workers AI draft used when binding present (+ sign-off/opt-out)",
+  bathBuns.draft.body.startsWith("Hello Bath Buns team, I help bakeries") &&
+  bathBuns.draft.body.includes('Reply "no thanks"'));
+env.AI = { run: async () => { throw new Error("ai down"); } };
+const fallbackRun = await call("/api/research/run", { method: "POST",
+  cookie: relogin.cookie,
+  body: { niche: "Bakeries", city: "Kent", count: 5 } });
+const kentCakes = fallbackRun.data.businesses
+  .find((b) => b.name === "Kent Cakes");
+check("AI failure falls back to built-in unique draft",
+  kentCakes.draft.body.includes("could not find a website") &&
+  kentCakes.draft.body.includes('Reply "no thanks"'));
+delete env.AI;
+
+// Large count batches at 50, duplicates excluded on re-run
+const batchRun = await call("/api/research/run", { method: "POST",
+  cookie: relogin.cookie,
+  body: { niche: "Restaurants", city: "Leeds", count: 1000 } });
+check("count 1000 runs in batches of 50, re-run dedupes team-wide",
+  batchRun.data.run.processed_count <= 50 &&
+  /batches of 50/.test(batchRun.data.run.batch_note) &&
+  batchRun.data.run.kept_count === 0 &&
+  batchRun.data.run.excluded_reasons.duplicate >= 4);
+
+// Source failure = clear simple error, no crash, run recorded
+const failRunRes = await call("/api/research/run", { method: "POST",
+  cookie: relogin.cookie,
+  body: { niche: "Restaurants", city: "Failtown", count: 5 } });
+check("source failure = clear 502, nothing saved",
+  failRunRes.status === 502 &&
+  /did not answer/.test(failRunRes.data.error));
+const afterFail = await call("/api/businesses", { cookie: relogin.cookie });
+check("failed run recorded honestly",
+  afterFail.data.runs[0].status === "failed" &&
+  afterFail.data.runs[0].city === "Failtown");
+const noCity = await call("/api/research/run", { method: "POST",
+  cookie: relogin.cookie,
+  body: { niche: "Restaurants", city: "Nowhereville", count: 5 } });
+check("unknown city = clear message",
+  noCity.status === 502 && /could not find/.test(noCity.data.error));
+check("health reports step 4 + research source",
+  (await call("/api/health")).data.step === "4-research" &&
+  (await call("/api/health")).data.researchSource === "OpenStreetMap");
+
 
 console.log(failures === 0 ? "\nAll checks passed." : "\n" + failures + " check(s) FAILED.");
 process.exit(failures === 0 ? 0 : 1);

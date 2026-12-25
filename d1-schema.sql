@@ -104,3 +104,87 @@ CREATE TABLE IF NOT EXISTS auth_attempts (
   count INTEGER NOT NULL DEFAULT 0,
   window_start TEXT NOT NULL
 );
+
+-- Step 4: business research + drafts. Additive only; the Worker
+-- creates these on first API call, so the live D1 needs no manual
+-- migration. Businesses are team-visible (dedupe by business_key:
+-- website domain, else name+city) so two members never email the
+-- same business. Drafts belong to their creator.
+CREATE TABLE IF NOT EXISTS research_runs (
+  id TEXT PRIMARY KEY,
+  created_by TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  niche TEXT NOT NULL,
+  own_niche TEXT NOT NULL DEFAULT '',
+  city TEXT NOT NULL,
+  country TEXT NOT NULL DEFAULT '',
+  requested_count INTEGER NOT NULL,
+  processed_count INTEGER NOT NULL DEFAULT 0,
+  need_filter TEXT NOT NULL DEFAULT 'any',
+  source TEXT NOT NULL DEFAULT 'OpenStreetMap',
+  status TEXT NOT NULL DEFAULT 'running'
+    CHECK (status IN ('running', 'done', 'failed')),
+  found_count INTEGER NOT NULL DEFAULT 0,
+  kept_count INTEGER NOT NULL DEFAULT 0,
+  excluded_count INTEGER NOT NULL DEFAULT 0,
+  excluded_reasons TEXT NOT NULL DEFAULT '{}',
+  error TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  completed_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS businesses (
+  id TEXT PRIMARY KEY,
+  run_id TEXT REFERENCES research_runs (id) ON DELETE SET NULL,
+  created_by TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  business_key TEXT NOT NULL,
+  niche TEXT NOT NULL,
+  name TEXT NOT NULL,
+  city TEXT NOT NULL DEFAULT '',
+  country TEXT NOT NULL DEFAULT '',
+  address TEXT NOT NULL DEFAULT '',
+  phone TEXT NOT NULL DEFAULT '',
+  website TEXT NOT NULL DEFAULT '',
+  domain TEXT NOT NULL DEFAULT '',
+  email TEXT NOT NULL DEFAULT '',
+  email_source TEXT NOT NULL DEFAULT '',
+  email_proof_page TEXT NOT NULL DEFAULT '',
+  email_proof_snippet TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL DEFAULT 'OpenStreetMap',
+  source_id TEXT NOT NULL DEFAULT '',
+  label TEXT NOT NULL DEFAULT 'General'
+    CHECK (label IN ('True detail', 'General')),
+  problem_id TEXT NOT NULL DEFAULT 'general',
+  problem_title TEXT NOT NULL DEFAULT '',
+  problem_proof TEXT NOT NULL DEFAULT '',
+  proof_page TEXT NOT NULL DEFAULT '',
+  checked_at TEXT NOT NULL,
+  score INTEGER NOT NULL DEFAULT 0,
+  score_reasons TEXT NOT NULL DEFAULT '[]',
+  confidence TEXT NOT NULL DEFAULT 'medium',
+  check_first INTEGER NOT NULL DEFAULT 0,
+  check_first_reason TEXT NOT NULL DEFAULT '',
+  checks TEXT NOT NULL DEFAULT '{}',
+  website_title TEXT NOT NULL DEFAULT '',
+  website_description TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'new',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS businesses_key_idx
+  ON businesses (lower(business_key));
+
+CREATE TABLE IF NOT EXISTS drafts (
+  id TEXT PRIMARY KEY,
+  business_id TEXT NOT NULL UNIQUE REFERENCES businesses (id) ON DELETE CASCADE,
+  created_by TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  subject TEXT NOT NULL DEFAULT '',
+  body TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'draft'
+    CHECK (status IN ('draft', 'approved', 'rejected')),
+  still_open INTEGER NOT NULL DEFAULT 0,
+  independent INTEGER NOT NULL DEFAULT 0,
+  right_person INTEGER NOT NULL DEFAULT 0,
+  approved_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);

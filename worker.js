@@ -1,6 +1,7 @@
 // ============================================================
 // Resultora — Cloudflare Worker + D1 (free plan)
-// Step 3 (accounts + Gmail connect): serves the static app in
+// Step 4 (accounts + Gmail connect + business research): serves
+// the static app in
 // ./public and a JSON API backed by the D1 database bound as
 // env.DB. Members connect their own Gmails with Google OAuth;
 // sign-in happens on Google's page, so the app never sees a
@@ -18,9 +19,11 @@
 // - Each member's Gmail list is strictly their own rows, max
 //   10. The same Gmail cannot be connected by two members.
 // - The do-not-contact list is permanent: read + add only.
-// - Real sending starts OFF. The only email this step can send
+// - Real sending starts OFF. The only email this app can send
 //   is a test email from a member's Gmail to that same Gmail,
-//   and Pause everyone blocks even that.
+//   and Pause everyone blocks even that. Step 4 research only
+//   finds businesses and drafts messages for approval — it
+//   never sends anything to a business.
 //
 // Passwords: PBKDF2 (WebCrypto) with a per-user salt.
 // Sessions: random token in an HttpOnly cookie; only its
@@ -234,6 +237,82 @@ const SCHEMA_STATEMENTS = [
   `CREATE UNIQUE INDEX IF NOT EXISTS do_not_contact_email_idx ON do_not_contact (lower(email)) WHERE email <> ''`,
   `CREATE UNIQUE INDEX IF NOT EXISTS do_not_contact_domain_idx ON do_not_contact (lower(domain)) WHERE domain <> ''`,
   `CREATE UNIQUE INDEX IF NOT EXISTS do_not_contact_business_key_idx ON do_not_contact (lower(business_key)) WHERE business_key <> ''`,
+  `CREATE TABLE IF NOT EXISTS research_runs (
+     id TEXT PRIMARY KEY,
+     created_by TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+     niche TEXT NOT NULL,
+     own_niche TEXT NOT NULL DEFAULT '',
+     city TEXT NOT NULL,
+     country TEXT NOT NULL DEFAULT '',
+     requested_count INTEGER NOT NULL,
+     processed_count INTEGER NOT NULL DEFAULT 0,
+     need_filter TEXT NOT NULL DEFAULT 'any',
+     source TEXT NOT NULL DEFAULT 'OpenStreetMap',
+     status TEXT NOT NULL DEFAULT 'running'
+       CHECK (status IN ('running','done','failed')),
+     found_count INTEGER NOT NULL DEFAULT 0,
+     kept_count INTEGER NOT NULL DEFAULT 0,
+     excluded_count INTEGER NOT NULL DEFAULT 0,
+     excluded_reasons TEXT NOT NULL DEFAULT '{}',
+     error TEXT NOT NULL DEFAULT '',
+     created_at TEXT NOT NULL,
+     completed_at TEXT
+   )`,
+  `CREATE TABLE IF NOT EXISTS businesses (
+     id TEXT PRIMARY KEY,
+     run_id TEXT REFERENCES research_runs (id) ON DELETE SET NULL,
+     created_by TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+     business_key TEXT NOT NULL,
+     niche TEXT NOT NULL,
+     name TEXT NOT NULL,
+     city TEXT NOT NULL DEFAULT '',
+     country TEXT NOT NULL DEFAULT '',
+     address TEXT NOT NULL DEFAULT '',
+     phone TEXT NOT NULL DEFAULT '',
+     website TEXT NOT NULL DEFAULT '',
+     domain TEXT NOT NULL DEFAULT '',
+     email TEXT NOT NULL DEFAULT '',
+     email_source TEXT NOT NULL DEFAULT '',
+     email_proof_page TEXT NOT NULL DEFAULT '',
+     email_proof_snippet TEXT NOT NULL DEFAULT '',
+     source TEXT NOT NULL DEFAULT 'OpenStreetMap',
+     source_id TEXT NOT NULL DEFAULT '',
+     label TEXT NOT NULL DEFAULT 'General'
+       CHECK (label IN ('True detail','General')),
+     problem_id TEXT NOT NULL DEFAULT 'general',
+     problem_title TEXT NOT NULL DEFAULT '',
+     problem_proof TEXT NOT NULL DEFAULT '',
+     proof_page TEXT NOT NULL DEFAULT '',
+     checked_at TEXT NOT NULL,
+     score INTEGER NOT NULL DEFAULT 0,
+     score_reasons TEXT NOT NULL DEFAULT '[]',
+     confidence TEXT NOT NULL DEFAULT 'medium',
+     check_first INTEGER NOT NULL DEFAULT 0,
+     check_first_reason TEXT NOT NULL DEFAULT '',
+     checks TEXT NOT NULL DEFAULT '{}',
+     website_title TEXT NOT NULL DEFAULT '',
+     website_description TEXT NOT NULL DEFAULT '',
+     status TEXT NOT NULL DEFAULT 'new',
+     created_at TEXT NOT NULL,
+     updated_at TEXT NOT NULL
+   )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS businesses_key_idx
+     ON businesses (lower(business_key))`,
+  `CREATE TABLE IF NOT EXISTS drafts (
+     id TEXT PRIMARY KEY,
+     business_id TEXT NOT NULL UNIQUE REFERENCES businesses (id) ON DELETE CASCADE,
+     created_by TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+     subject TEXT NOT NULL DEFAULT '',
+     body TEXT NOT NULL DEFAULT '',
+     status TEXT NOT NULL DEFAULT 'draft'
+       CHECK (status IN ('draft','approved','rejected')),
+     still_open INTEGER NOT NULL DEFAULT 0,
+     independent INTEGER NOT NULL DEFAULT 0,
+     right_person INTEGER NOT NULL DEFAULT 0,
+     approved_at TEXT,
+     created_at TEXT NOT NULL,
+     updated_at TEXT NOT NULL
+   )`,
   `CREATE TABLE IF NOT EXISTS auth_attempts (
      key_hash TEXT PRIMARY KEY,
      count INTEGER NOT NULL DEFAULT 0,
@@ -904,10 +983,1118 @@ async function handleGmailTest(db, env, user, id) {
     message: "Test email sent to " + row.email + ". Check that inbox." });
 }
 
+// ------------------------------------------------------------
+// Step 4: business research + unique draft + approval queue
+//
+// Source decision (honest): Overture Maps places are published
+// as large GeoParquet files on S3/Azure and are normally queried
+// with DuckDB/Athena — there is no free live query API, and
+// DuckDB (native/WASM + big range reads) does not fit inside a
+// Cloudflare Worker request. So this step queries OpenStreetMap
+// (free open data) through Nominatim geocoding + one Overpass
+// request per run, behind a small source adapter. Overture is
+// the next pipeline step (offline extract -> D1). Lists are
+// never copied from Google Maps, Yelp, LinkedIn or Facebook.
+//
+// Research never sends email. Approved drafts wait for the
+// sending step.
+// ------------------------------------------------------------
+
+const RESEARCH_MAX_PER_RUN = 50; // Worker time limits: batch larger asks
+const RESEARCH_COUNTS = [5, 10, 20, 50, 100, 500, 1000];
+const RESEARCH_NEEDS = ["any", "no_website", "not_phone_friendly",
+  "outdated", "no_social"];
+const SOURCE_NAME = "OpenStreetMap";
+const SOURCE_UA = "Resultora/1.0 (team outreach research; contact: the team owner)";
+
+// All 53 niches, grouped, each mapped to OpenStreetMap tags.
+// A selector is one tag object; several selectors are OR-ed.
+const NICHES = [
+  // Food and hospitality
+  ["Food and hospitality", "Restaurants", [{ amenity: "restaurant" }], true],
+  ["Food and hospitality", "Cafés", [{ amenity: "cafe" }], false],
+  ["Food and hospitality", "Bakeries", [{ shop: "bakery" }], true],
+  ["Food and hospitality", "Caterers", [{ craft: "caterer" }, { shop: "caterer" }], true],
+  ["Food and hospitality", "Hotels", [{ tourism: "hotel" }], true],
+  ["Food and hospitality", "Short-term rentals",
+    [{ tourism: "guest_house" }, { tourism: "apartment" }, { tourism: "chalet" }], true],
+  // Property and home
+  ["Property and home", "Real estate", [{ office: "estate_agent" }], true],
+  ["Property and home", "Property managers",
+    [{ office: "property_management" }, { office: "estate_agent" }], false],
+  ["Property and home", "Builders",
+    [{ craft: "builder" }, { office: "construction_company" }], false],
+  ["Property and home", "Roofers", [{ craft: "roofer" }], false],
+  ["Property and home", "Plumbers", [{ craft: "plumber" }], true],
+  ["Property and home", "Electricians", [{ craft: "electrician" }], true],
+  ["Property and home", "Cleaners",
+    [{ shop: "laundry" }, { shop: "dry_cleaning" }, { office: "cleaning" }, { craft: "cleaner" }], true],
+  ["Property and home", "Landscapers",
+    [{ craft: "gardener" }, { craft: "landscaper" }, { shop: "garden_centre" }], false],
+  ["Property and home", "Interior designers",
+    [{ craft: "interior_designer" }, { office: "interior_design" }, { shop: "interior_decoration" }], false],
+  // Health
+  ["Health", "Doctors", [{ amenity: "doctors" }, { healthcare: "doctor" }], true],
+  ["Health", "Dentists", [{ amenity: "dentist" }, { healthcare: "dentist" }], true],
+  ["Health", "Private clinics", [{ amenity: "clinic" }, { healthcare: "clinic" }], true],
+  ["Health", "Hospitals", [{ amenity: "hospital" }, { healthcare: "hospital" }], true],
+  ["Health", "Physiotherapists", [{ healthcare: "physiotherapist" }], true],
+  ["Health", "Vets", [{ amenity: "veterinary" }], true],
+  ["Health", "Pharmacies", [{ amenity: "pharmacy" }, { healthcare: "pharmacy" }], false],
+  ["Health", "Home care agencies",
+    [{ healthcare: "home_care" }, { office: "home_care" }, { social_facility: "home_care" }], false],
+  // Beauty and fitness
+  ["Beauty and fitness", "Salons", [{ shop: "beauty" }, { shop: "hairdresser" }], true],
+  ["Beauty and fitness", "Barbers", [{ shop: "hairdresser" }], true],
+  ["Beauty and fitness", "Spas",
+    [{ leisure: "spa" }, { amenity: "spa" }, { shop: "massage" }], true],
+  ["Beauty and fitness", "Gyms",
+    [{ leisure: "fitness_centre" }, { leisure: "sports_centre" }], true],
+  // Professional
+  ["Professional", "Lawyers", [{ office: "lawyer" }], true],
+  ["Professional", "Accountants",
+    [{ office: "accountant" }, { office: "tax_advisor" }], true],
+  ["Professional", "Insurance agents", [{ office: "insurance" }], false],
+  ["Professional", "Consultants", [{ office: "consulting" }], true],
+  ["Professional", "Recruiters", [{ office: "employment_agency" }], false],
+  // Education
+  ["Education", "Schools", [{ amenity: "school" }], false],
+  ["Education", "Daycares", [{ amenity: "kindergarten" }, { amenity: "childcare" }], false],
+  ["Education", "Tutors",
+    [{ office: "tutoring" }, { amenity: "training" }, { office: "educational_institution" }], true],
+  ["Education", "Training centres",
+    [{ amenity: "training" }, { office: "training" }, { amenity: "college" }], true],
+  // Creative
+  ["Creative", "Authors", [{ office: "writer" }, { craft: "writer" }], false],
+  ["Creative", "Photographers", [{ craft: "photographer" }, { shop: "photo" }], true],
+  ["Creative", "Musicians", [{ craft: "musician" }, { shop: "musical_instrument" }], true],
+  ["Creative", "Event planners",
+    [{ office: "event_management" }, { craft: "event_planner" }], true],
+  // Shops and auto
+  ["Shops and auto", "Boutiques", [{ shop: "boutique" }, { shop: "clothes" }], false],
+  ["Shops and auto", "Jewellers", [{ shop: "jewelry" }], false],
+  ["Shops and auto", "Furniture shops", [{ shop: "furniture" }], false],
+  ["Shops and auto", "Online stores", [{ shop: "e-commerce" }, { office: "e-commerce" }], false],
+  ["Shops and auto", "Car dealers", [{ shop: "car" }], true],
+  ["Shops and auto", "Mechanics", [{ shop: "car_repair" }], true],
+  // Community
+  ["Community", "Churches",
+    [{ amenity: "place_of_worship", religion: "christian" }], false],
+  ["Community", "Charities",
+    [{ office: "charity" }, { amenity: "social_facility" }], false],
+  // Commercial services
+  ["Commercial services", "Fire protection companies",
+    [{ craft: "fire_protection" }, { office: "fire_protection" }], false],
+  ["Commercial services", "Commercial HVAC companies", [{ craft: "hvac" }], true],
+  ["Commercial services", "Commercial plumbing companies", [{ craft: "plumber" }], true],
+  ["Commercial services", "Commercial refrigeration companies",
+    [{ craft: "refrigeration" }, { office: "refrigeration" }], true],
+  ["Commercial services", "Backflow testing companies",
+    [{ craft: "backflow_testing" }, { office: "backflow_testing" }], false],
+].map(([group, name, selectors, booking]) =>
+  ({ group, name, selectors, booking: !!booking }));
+
+const nicheByName = (name) =>
+  NICHES.find((n) => n.name.toLowerCase() === String(name || "").toLowerCase());
+
+// The ideas library: sign to look for, what it may cost them,
+// the service that helps, and one first question. All ideas are
+// "Still testing" until about 300 real emails prove what works.
+const IDEAS = [
+  { id: "no_website", title: "No website listed", niches: "all", weight: 25,
+    sign: "The open-data listing has no website for this business.",
+    cost: "People who search online may not find them, or may pick a competitor they can check first.",
+    service: "New website",
+    question: "When someone searches for you online, where do they land today?",
+    detail: (b) => `I looked for ${b.name} online and could not find a website for the business in ${b.city}.` },
+  { id: "website_down", title: "Website does not open", niches: "all", weight: 25,
+    sign: "The listed website did not open when Resultora checked it.",
+    cost: "Every visitor who hits a dead page may leave and not come back.",
+    service: "Website repair",
+    question: "Did you know your website was not opening when I checked?",
+    detail: (b) => `I tried to open the website listed for ${b.name} and it did not load.` },
+  { id: "not_phone_friendly", title: "Website hard to use on a phone", niches: "all", weight: 18,
+    sign: "The homepage has no mobile viewport setting, so phones must zoom and scroll sideways.",
+    cost: "Most visitors come by phone, and a hard-to-read page may send them away in seconds.",
+    service: "Website redesign",
+    question: "Do most of your customers find you on their phones?",
+    detail: (b) => `I opened the ${b.name} website on a phone-sized screen and it is not set up for phones, so the text stays tiny and hard to read.` },
+  { id: "no_contact_way", title: "No easy way to contact them online", niches: "all", weight: 15,
+    sign: "No contact form and no public email were found on the homepage or contact page.",
+    cost: "A ready customer with one quick question may give up instead of calling.",
+    service: "Enquiry forms and follow-up",
+    question: "If someone wants to ask you something after hours, what is the best way for them to reach you?",
+    detail: (b) => `I checked the ${b.name} website and could not find a contact form or an email address for a quick question.` },
+  { id: "no_booking", title: "No online booking or ordering", niches: "booking", weight: 12,
+    sign: "No booking, reservation, appointment or order link was found on the pages checked.",
+    cost: "People who want to book at night or on weekends may book with someone else instead.",
+    service: "Online booking",
+    question: "Can your customers book or order online today, or only by phone?",
+    detail: (b) => `I looked on the ${b.name} website for a way to book or order online and could not find one.` },
+  { id: "outdated", title: "Website looks outdated", niches: "all", weight: 10,
+    sign: "The newest copyright year on the site is several years old.",
+    cost: "An old-looking site may make people wonder if the business is still open.",
+    service: "Website updates",
+    question: "When was your website last updated?",
+    detail: (b) => `The ${b.name} website still shows an old copyright year (${b.copyrightYear || "years ago"}), which can make visitors wonder if you are still open.` },
+  { id: "no_social", title: "No social media links on the website", niches: "all", weight: 6,
+    sign: "No links to Facebook, Instagram, TikTok, X, YouTube or LinkedIn were found on the pages checked.",
+    cost: "Happy customers may have no easy way to follow, share or review the business.",
+    service: "Social media",
+    question: "Where do your customers follow you online today?",
+    detail: (b) => `I checked the ${b.name} website and could not find links to any social media pages.` },
+  { id: "general", title: "General first question", niches: "all", weight: 0,
+    sign: "Nothing strong was proven, so the message only asks one honest question.",
+    cost: "Unknown — that is why we ask instead of claiming.",
+    service: "Depends on their answer",
+    question: "What is the one thing about getting customers online that you wish worked better?",
+    detail: () => "" },
+];
+const ideaById = (id) => IDEAS.find((i) => i.id === id) || IDEAS[IDEAS.length - 1];
+
+// ---------- small text / URL helpers ----------
+
+const normKey = (v) => String(v || "").toLowerCase()
+  .normalize("NFKD").replace(/[̀-ͯ]/g, "")
+  .replace(/[^a-z0-9]+/g, " ").trim();
+
+function domainOf(urlText) {
+  try {
+    return new URL(urlText).hostname.toLowerCase().replace(/^www\./, "");
+  } catch { return ""; }
+}
+
+function businessKeyOf(name, city, website) {
+  const domain = domainOf(website);
+  if (domain) return "domain:" + domain;
+  return "name:" + normKey(name) + "|" + normKey(city);
+}
+
+// SSRF guard: only public http/https sites may be fetched.
+function isPublicHttpUrl(urlText) {
+  let u;
+  try { u = new URL(urlText); } catch { return false; }
+  if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host || host === "localhost" || host.endsWith(".localhost") ||
+      host.endsWith(".local") || host.endsWith(".internal") ||
+      host === "metadata.google.internal") return false;
+  if (host.includes(":")) { // IPv6 literal
+    return !(host === "::1" || host.startsWith("fe80:") ||
+             host.startsWith("fc") || host.startsWith("fd") || host === "::");
+  }
+  const v4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (v4) {
+    const [a, b] = [Number(v4[1]), Number(v4[2])];
+    if (a === 10 || a === 127 || a === 0 || (a === 172 && b >= 16 && b <= 31) ||
+        (a === 192 && b === 168) || (a === 169 && b === 254) ||
+        (a === 100 && b >= 64 && b <= 127)) return false;
+  }
+  return true;
+}
+
+async function fetchWithTimeout(url, options = {}, ms = 8000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ms);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Fetch a business web page safely: validate every redirect hop,
+// cap the body, only accept html/text.
+async function fetchPublicPage(urlText) {
+  let current = urlText;
+  for (let hop = 0; hop <= 3; hop++) {
+    if (!isPublicHttpUrl(current)) return { ok: false, blocked: true, url: current };
+    let res;
+    try {
+      res = await fetchWithTimeout(current, {
+        redirect: "manual",
+        headers: { "User-Agent": SOURCE_UA, Accept: "text/html,application/xhtml+xml" },
+      }, 6000);
+    } catch {
+      return { ok: false, url: current };
+    }
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get("Location");
+      if (!location) return { ok: false, url: current, status: res.status };
+      current = new URL(location, current).toString();
+      continue;
+    }
+    if (!res.ok) return { ok: false, url: current, status: res.status };
+    const type = (res.headers.get("Content-Type") || "").toLowerCase();
+    if (type && !type.includes("html") && !type.includes("text")) {
+      return { ok: false, url: current, status: res.status };
+    }
+    let html = "";
+    try {
+      const reader = res.body && res.body.getReader ? res.body.getReader() : null;
+      if (reader) {
+        const decoder = new TextDecoder();
+        let total = 0;
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.length;
+          html += decoder.decode(value, { stream: true });
+          if (total > 300000) { try { await reader.cancel(); } catch {} break; }
+        }
+        html += decoder.decode();
+      } else {
+        html = (await res.text()).slice(0, 300000);
+      }
+    } catch {
+      return { ok: false, url: current };
+    }
+    return { ok: true, url: current, html };
+  }
+  return { ok: false, url: current };
+}
+
+const stripTags = (html) => String(html || "")
+  .replace(/<script[\s\S]*?<\/script>/gi, " ")
+  .replace(/<style[\s\S]*?<\/style>/gi, " ")
+  .replace(/<[^>]+>/g, " ")
+  .replace(/&nbsp;/gi, " ").replace(/&amp;/gi, "&")
+  .replace(/&lt;/gi, "<").replace(/&gt;/gi, ">")
+  .replace(/&#39;|&apos;/gi, "'").replace(/&quot;/gi, '"')
+  .replace(/\s+/g, " ").trim();
+
+function pageTitle(html) {
+  const m = String(html).match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  return m ? stripTags(m[1]).slice(0, 160) : "";
+}
+function pageDescription(html) {
+  const m = String(html).match(
+    /<meta[^>]+(?:name|property)=["'](?:description|og:description)["'][^>]*content=["']([^"']*)["']/i) ||
+    String(html).match(
+    /<meta[^>]+content=["']([^"']*)["'][^>]*(?:name|property)=["'](?:description|og:description)["']/i);
+  return m ? stripTags(m[1]).slice(0, 300) : "";
+}
+
+// Public email ONLY from the page itself, with proof. Never guessed.
+function extractEmail(html, pageUrl) {
+  const text = stripTags(html);
+  const candidates = [];
+  for (const m of String(html).matchAll(/mailto:([^"'?\s>]+)/gi)) {
+    candidates.push(decodeURIComponent(m[1]));
+  }
+  for (const m of text.matchAll(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g)) {
+    candidates.push(m[0]);
+  }
+  for (const raw of candidates) {
+    const email = cleanEmail(raw.replace(/[.,;:]+$/, ""));
+    if (!validEmail(email)) continue;
+    if (/\.(png|jpe?g|gif|svg|webp)$/i.test(email)) continue;
+    if (/(example\.|sentry|wixpress|@2x|your-?email|domain\.com)/i.test(email)) continue;
+    const at = text.toLowerCase().indexOf(email);
+    const snippet = at >= 0
+      ? text.slice(Math.max(0, at - 70), at + email.length + 70).trim()
+      : "Shown as a mailto link on the page.";
+    return { email, page: pageUrl, snippet: snippet.slice(0, 220) };
+  }
+  return null;
+}
+
+// ---------- source adapter: OpenStreetMap ----------
+
+async function geocodeCity(city, country) {
+  const q = encodeURIComponent(country ? `${city}, ${country}` : city);
+  const res = await fetchWithTimeout(
+    `https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&q=${q}`,
+    { headers: { "User-Agent": SOURCE_UA, Accept: "application/json" } }, 8000);
+  if (!res.ok) throw new Error("geocode_failed");
+  const rows = await res.json().catch(() => []);
+  if (!Array.isArray(rows) || !rows.length) throw new Error("city_not_found");
+  const row = rows[0];
+  const bb = (row.boundingbox || []).map(Number); // [south, north, west, east]
+  if (bb.length !== 4 || bb.some((n) => !Number.isFinite(n))) {
+    const lat = Number(row.lat), lon = Number(row.lon);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) throw new Error("city_not_found");
+    return { south: lat - 0.15, north: lat + 0.15, west: lon - 0.15, east: lon + 0.15 };
+  }
+  // Keep the box city-sized so one Overpass request stays light.
+  const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+  const lat = Number(row.lat), lon = Number(row.lon);
+  return {
+    south: clamp(bb[0], lat - 0.35, lat), north: clamp(bb[1], lat, lat + 0.35),
+    west: clamp(bb[2], lon - 0.35, lon), east: clamp(bb[3], lon, lon + 0.35),
+  };
+}
+
+function overpassQuery(selectors, bbox, limit) {
+  const box = `${bbox.south},${bbox.west},${bbox.north},${bbox.east}`;
+  const parts = selectors.map((sel) => {
+    const tags = Object.entries(sel)
+      .map(([k, v]) => `["${k}"="${String(v).replace(/"/g, "")}"]`).join("");
+    return `nwr${tags}(${box});`;
+  });
+  return `[out:json][timeout:25];(${parts.join("")});out center tags ${limit};`;
+}
+
+async function fetchBusinessesFromSource({ niche, ownNiche, city, country, limit }) {
+  const bbox = await geocodeCity(city, country);
+  let query;
+  if (ownNiche) {
+    const box = `${bbox.south},${bbox.west},${bbox.north},${bbox.east}`;
+    const term = normKey(ownNiche).replace(/ /g, ".*").replace(/[^a-z0-9.*]/g, "");
+    query = `[out:json][timeout:25];(` +
+      `nwr["name"~"${term}",i](${box});` +
+      `nwr["craft"~"${term}",i](${box});` +
+      `nwr["shop"~"${term}",i](${box});` +
+      `nwr["office"~"${term}",i](${box});` +
+      `nwr["amenity"~"${term}",i](${box});` +
+      `);out center tags ${limit};`;
+  } else {
+    query = overpassQuery(niche.selectors, bbox, limit);
+  }
+  const res = await fetchWithTimeout("https://overpass-api.de/api/interpreter", {
+    method: "POST",
+    headers: {
+      "User-Agent": SOURCE_UA,
+      "Content-Type": "application/x-www-form-urlencoded",
+      Accept: "application/json",
+    },
+    body: "data=" + encodeURIComponent(query),
+  }, 30000);
+  if (!res.ok) throw new Error("source_failed");
+  const data = await res.json().catch(() => null);
+  if (!data || !Array.isArray(data.elements)) throw new Error("source_failed");
+  return data.elements.map((el) => {
+    const t = el.tags || {};
+    const website = cleanText(t.website || t["contact:website"] || t.url || "", 300);
+    const email = cleanEmail(t.email || t["contact:email"] || "");
+    const address = [
+      [t["addr:housenumber"], t["addr:street"]].filter(Boolean).join(" "),
+      t["addr:city"] || city, t["addr:postcode"],
+    ].filter(Boolean).join(", ");
+    return {
+      sourceId: `${el.type}/${el.id}`,
+      name: cleanText(t.name || t["name:en"] || "", 160),
+      website: website && !/^https?:\/\//i.test(website) ? "https://" + website : website,
+      email: validEmail(email) ? email : "",
+      phone: cleanText(t.phone || t["contact:phone"] || "", 60),
+      address: cleanText(address, 250),
+      city: cleanText(t["addr:city"] || city, 120),
+      brand: cleanText(t.brand || t.operator || "", 120),
+      openingHours: cleanText(t.opening_hours || "", 120),
+    };
+  });
+}
+
+// ---------- website research ----------
+
+const SOCIAL_HOSTS = ["facebook.com", "instagram.com", "tiktok.com",
+  "twitter.com", "x.com", "youtube.com", "linkedin.com"];
+const BOOKING_WORDS = /(book|booking|reserve|reservation|appointment|order online|order now|schedule)/i;
+const KNOWN_CHAINS = ["mcdonald", "kfc", "burger king", "subway", "starbucks",
+  "domino", "pizza hut", "hilton", "marriott", "holiday inn", "ibis",
+  "premier inn", "tesco", "aldi", "lidl", "spar", "shell", "bp "];
+
+async function researchWebsite(candidate) {
+  const checks = {
+    hasWebsite: !!candidate.website, websiteOpens: false,
+    websiteBlocked: false, phoneFriendly: null, hasContactForm: false,
+    hasSocial: false, hasBooking: false, copyrightYear: null,
+    title: "", description: "", emailFound: null, pagesChecked: [],
+  };
+  if (!candidate.website) return checks;
+  const home = await fetchPublicPage(candidate.website);
+  checks.pagesChecked.push(candidate.website);
+  if (!home.ok) {
+    checks.websiteBlocked = !!home.blocked;
+    return checks;
+  }
+  checks.websiteOpens = true;
+  const pages = [home];
+  // One contact page if the homepage links to it (same site only).
+  const contactHref = [...home.html.matchAll(/href=["']([^"']+)["']/gi)]
+    .map((m) => m[1])
+    .find((href) => /contact/i.test(href));
+  if (contactHref) {
+    try {
+      const contactUrl = new URL(contactHref, home.url).toString();
+      if (domainOf(contactUrl) === domainOf(home.url) &&
+          contactUrl !== home.url) {
+        const contact = await fetchPublicPage(contactUrl);
+        checks.pagesChecked.push(contactUrl);
+        if (contact.ok) pages.push(contact);
+      }
+    } catch { /* ignore a bad link */ }
+  }
+  const allHtml = pages.map((p) => p.html).join("\n");
+  checks.title = pageTitle(home.html);
+  checks.description = pageDescription(home.html);
+  checks.phoneFriendly =
+    /<meta[^>]+name=["']viewport["']/i.test(home.html);
+  checks.hasContactForm = /<form[\s>]/i.test(allHtml);
+  checks.hasSocial = SOCIAL_HOSTS.some((h) =>
+    allHtml.toLowerCase().includes(h));
+  checks.hasBooking = BOOKING_WORDS.test(stripTags(allHtml)) ||
+    /(calendly|opentable|resy|booksy|fresha|treatwell|mindbody)/i.test(allHtml);
+  const years = [...stripTags(allHtml).matchAll(
+    /(?:©|copyright)\s*(?:\d{4}\s*[-–]\s*)?(\d{4})/gi)]
+    .map((m) => Number(m[1])).filter((y) => y >= 1990 && y <= 2100);
+  checks.copyrightYear = years.length ? Math.max(...years) : null;
+  for (const page of pages) {
+    const found = extractEmail(page.html, page.url);
+    if (found) { checks.emailFound = found; break; }
+  }
+  return checks;
+}
+
+function identityConfidence(candidate, checks, city) {
+  if (!checks.websiteOpens) return "low";
+  const hay = normKey(checks.title + " " + checks.description);
+  const nameTokens = normKey(candidate.name).split(" ")
+    .filter((t) => t.length > 2);
+  const nameHit = nameTokens.length &&
+    nameTokens.filter((t) => hay.includes(t)).length >=
+      Math.ceil(nameTokens.length / 2);
+  const cityHit = normKey(city) && hay.includes(normKey(city));
+  if (nameHit && cityHit) return "high";
+  if (nameHit || cityHit) return "medium";
+  return "low";
+}
+
+function pickProblem(candidate, checks, niche, need) {
+  const year = new Date().getFullYear();
+  const found = [];
+  if (!candidate.website) found.push("no_website");
+  else if (!checks.websiteOpens) found.push("website_down");
+  else {
+    if (checks.phoneFriendly === false) found.push("not_phone_friendly");
+    if (!checks.hasContactForm && !checks.emailFound) found.push("no_contact_way");
+    if (niche && niche.booking && !checks.hasBooking) found.push("no_booking");
+    if (checks.copyrightYear && checks.copyrightYear <= year - 3) found.push("outdated");
+    if (!checks.hasSocial) found.push("no_social");
+  }
+  const needMap = { no_website: "no_website",
+    not_phone_friendly: "not_phone_friendly",
+    outdated: "outdated", no_social: "no_social" };
+  let problemId = "general";
+  if (need && need !== "any" && found.includes(needMap[need])) {
+    problemId = needMap[need];
+  } else if (found.length) {
+    problemId = found[0];
+  }
+  return { problemId, found, matchesNeed:
+    !need || need === "any" || found.includes(needMap[need]) };
+}
+
+function proofFor(problemId, candidate, checks, checkedAt) {
+  const day = checkedAt.slice(0, 10);
+  switch (problemId) {
+    case "no_website":
+      return { proof: `The ${SOURCE_NAME} listing checked on ${day} has no website for this business.`,
+               page: "" };
+    case "website_down":
+      return { proof: checks.websiteBlocked
+          ? `The listed website address was not safe to open on ${day}, so Resultora did not open it.`
+          : `Resultora tried to open the listed website on ${day} and it did not load.`,
+               page: candidate.website };
+    case "not_phone_friendly":
+      return { proof: `The homepage checked on ${day} has no mobile viewport setting, so phones show it tiny.`,
+               page: checks.pagesChecked[0] || candidate.website };
+    case "no_contact_way":
+      return { proof: `No contact form and no public email were found on the pages checked on ${day}: ${checks.pagesChecked.join(", ")}`,
+               page: checks.pagesChecked[0] || candidate.website };
+    case "no_booking":
+      return { proof: `No booking or order link was found on the pages checked on ${day}: ${checks.pagesChecked.join(", ")}`,
+               page: checks.pagesChecked[0] || candidate.website };
+    case "outdated":
+      return { proof: `The newest copyright year found on ${day} is ${checks.copyrightYear}.`,
+               page: checks.pagesChecked[0] || candidate.website };
+    case "no_social":
+      return { proof: `No social media links were found on the pages checked on ${day}: ${checks.pagesChecked.join(", ")}`,
+               page: checks.pagesChecked[0] || candidate.website };
+    default:
+      return { proof: `Nothing strong was proven on ${day}, so this is a general question only.`,
+               page: checks.pagesChecked[0] || candidate.website || "" };
+  }
+}
+
+function scoreBusiness({ label, problemId, hasEmail, confidence, checkFirst }) {
+  const reasons = [];
+  let score;
+  if (label === "True detail") {
+    const idea = ideaById(problemId);
+    score = 55 + idea.weight;
+    reasons.push(`Proven problem found: ${idea.title} (+${idea.weight}).`);
+  } else {
+    score = 35;
+    reasons.push("No proven problem, so this is General and can never score above 50.");
+  }
+  if (hasEmail) { score += 10; reasons.push("A public email was found (+10)."); }
+  else reasons.push("No public email found yet (+0).");
+  if (confidence === "high") { score += 10; reasons.push("Website name and city match the listing (+10)."); }
+  else if (confidence === "medium") reasons.push("Website partly matches the listing (+0).");
+  else { score -= 15; reasons.push("Could not confirm this website belongs to this business (−15)."); }
+  if (checkFirst) { score -= 10; reasons.push("Check first: may be a chain, one of several places, or uncertain (−10)."); }
+  if (label === "General") score = Math.min(score, 50);
+  return { score: Math.max(0, Math.min(95, score)), reasons };
+}
+
+// ---------- draft composer (AI if available, else fallback) ----------
+
+const OPT_OUT = 'Not interested? Reply "no thanks" and I won\'t write again.';
+
+function hashCode(text) {
+  let h = 0;
+  for (let i = 0; i < text.length; i++) h = (h * 31 + text.charCodeAt(i)) | 0;
+  return Math.abs(h);
+}
+
+function signOff(user, settings) {
+  const first = String(user.name || "").trim().split(/\s+/)[0] || "there";
+  const lines = ["Thanks for reading,", first,
+    (settings && settings.business_name) || "Resultora"];
+  if (settings && settings.business_address) lines.push(settings.business_address);
+  lines.push("", OPT_OUT);
+  return lines.join("\n");
+}
+
+// Deterministic fallback: varies by proven detail, niche, city,
+// what the business does, and a per-business variant — never a
+// name-swap template.
+function composeFallbackDraft(b, user, settings) {
+  const idea = ideaById(b.problemId);
+  const variant = hashCode(b.businessKey) % 3;
+  const what = b.websiteDescription
+    ? `I saw on your website that you ${b.websiteDescription
+        .replace(/^(we|our team)\s+/i, "").replace(/\.$/, "").toLowerCase()
+        .slice(0, 110)}.`
+    : "";
+  let body;
+  if (b.label === "General") {
+    const openings = [
+      `Hello ${b.name} team, I help small ${b.nicheLabel} businesses in places like ${b.city} get more customers online.`,
+      `Hello, I came across ${b.name} while looking at ${b.nicheLabel} businesses in ${b.city}.`,
+      `Hello ${b.name} team, I work with local businesses like yours in ${b.city} on getting more enquiries online.`,
+    ];
+    body = [openings[variant], what,
+      "I do not want to guess what you need, so can I ask one quick question?",
+      idea.question].filter(Boolean).join("\n\n");
+  } else {
+    const openings = [
+      `Hello ${b.name} team, I was looking at ${b.nicheLabel} businesses in ${b.city} and noticed one thing about yours.`,
+      `Hello, I found ${b.name} while researching ${b.nicheLabel} businesses in ${b.city}.`,
+      `Hello ${b.name} team, a quick note from someone who helps ${b.nicheLabel} businesses get more customers online.`,
+    ];
+    const detail = idea.detail({ ...b, copyrightYear: b.copyrightYear });
+    const cost = `That may mean ${idea.cost.charAt(0).toLowerCase()}${idea.cost.slice(1)}`;
+    body = [openings[variant], what, detail, cost, idea.question]
+      .filter(Boolean).join("\n\n");
+  }
+  return { subject: `A quick question for ${b.name}`,
+           body: body + "\n\n" + signOff(user, settings) };
+}
+
+async function composeDraft(env, b, user, settings) {
+  const fallback = composeFallbackDraft(b, user, settings);
+  if (!env.AI || typeof env.AI.run !== "function") return fallback;
+  const idea = ideaById(b.problemId);
+  const facts = [
+    `Business: ${b.name}`, `City: ${b.city}`, `Niche: ${b.nicheLabel}`,
+    b.websiteTitle ? `Website title: ${b.websiteTitle}` : "",
+    b.websiteDescription ? `Website description: ${b.websiteDescription}` : "",
+    b.label === "True detail"
+      ? `Proven problem (only claim this): ${idea.title}. Proof: ${b.problemProof}`
+      : "No proven problem. Ask one general question only; claim nothing.",
+    `First question to end with: ${idea.question}`,
+  ].filter(Boolean).join("\n");
+  try {
+    const model = String(env.AI_MODEL || "@cf/google/gemma-4-26b-a4b-it");
+    const result = await Promise.race([
+      env.AI.run(model, {
+        messages: [
+          { role: "system", content:
+            "You write short, warm first outreach emails in very simple English. " +
+            "Use ONLY the proven facts given. Never invent clients, reviews, results, " +
+            "prices or promises. No price, no list of services, no links, no false praise. " +
+            "One problem or question, cost framed with 'may', end with the one easy question given. " +
+            "Write only the email body, no subject, no sign-off." },
+          { role: "user", content: facts },
+        ],
+        max_tokens: 350,
+      }),
+      new Promise((_, reject) =>
+        setTimeout(() => reject(new Error("ai_timeout")), 12000)),
+    ]);
+    const text = String(
+      (result && (result.response ||
+        (result.choices && result.choices[0] &&
+         result.choices[0].message && result.choices[0].message.content))) || "")
+      .trim();
+    // Reject anything unsafe or off-brief; the fallback is honest.
+    if (!text || text.length > 2000 || !text.includes("?") ||
+        /https?:\/\/|www\.|\$\s?\d|£\s?\d|guarantee|double your/i.test(text)) {
+      return fallback;
+    }
+    return { subject: fallback.subject,
+             body: text + "\n\n" + signOff(user, settings) };
+  } catch {
+    return fallback;
+  }
+}
+
+// ---------- research run ----------
+
+const EXCLUSION_LABELS = {
+  no_name: "no name in the listing",
+  duplicate: "already on the team list (duplicate)",
+  do_not_contact: "on the do-not-contact stop list",
+  no_contact: "no email and no website, so no way to contact",
+  does_not_match_need: "does not match the need filter chosen",
+};
+
+async function runResearch(db, env, user, input) {
+  const niche = input.ownNiche ? null : nicheByName(input.niche);
+  const nicheLabel = input.ownNiche || niche.name;
+  const batch = Math.min(input.count, RESEARCH_MAX_PER_RUN);
+  const runId = crypto.randomUUID();
+  const now = nowIso();
+  await db.prepare(
+    `INSERT INTO research_runs
+       (id, created_by, niche, own_niche, city, country, requested_count,
+        need_filter, source, status, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?)`
+  ).bind(runId, user.id, nicheLabel, input.ownNiche || "", input.city,
+         input.country, input.count, input.need, SOURCE_NAME, now).run();
+
+  const failRun = async (message) => {
+    await db.prepare(
+      `UPDATE research_runs SET status = 'failed', error = ?, completed_at = ?
+       WHERE id = ?`
+    ).bind(message, nowIso(), runId).run();
+    return { error: message };
+  };
+
+  let candidates;
+  try {
+    candidates = await fetchBusinessesFromSource({
+      niche, ownNiche: input.ownNiche, city: input.city,
+      country: input.country, limit: Math.min(batch * 4, 200),
+    });
+  } catch (err) {
+    if (err && err.message === "city_not_found") {
+      return failRun(`We could not find "${input.city}" on the map. ` +
+        "Please check the city name and try again.");
+    }
+    return failRun("The free business data source did not answer. " +
+      "Nothing was saved. Please try again in a few minutes.");
+  }
+
+  // Team-wide dedupe + permanent stop list.
+  const existing = await db.prepare(
+    "SELECT lower(business_key) AS k FROM businesses").all();
+  const knownKeys = new Set(existing.results.map((r) => r.k));
+  const stops = await db.prepare(
+    "SELECT business_key, email, domain FROM do_not_contact").all();
+  const stopKeys = new Set(), stopEmails = new Set(), stopDomains = new Set();
+  for (const s of stops.results) {
+    if (s.business_key) stopKeys.add(s.business_key.toLowerCase());
+    if (s.email) stopEmails.add(s.email.toLowerCase());
+    if (s.domain) stopDomains.add(s.domain.toLowerCase());
+  }
+  const settings = await getSettings(db);
+
+  const nameCounts = new Map();
+  for (const c of candidates) {
+    const k = normKey(c.name);
+    if (k) nameCounts.set(k, (nameCounts.get(k) || 0) + 1);
+  }
+
+  const excluded = {};
+  const exclude = (reason) => { excluded[reason] = (excluded[reason] || 0) + 1; };
+  const seenThisRun = new Set();
+  const kept = [];
+  let processed = 0;
+
+  // Pre-filter, then research websites with capped concurrency.
+  const queue = [];
+  for (const c of candidates) {
+    if (processed + queue.length >= RESEARCH_MAX_PER_RUN) break;
+    if (kept.length + queue.length >= batch && input.count <= RESEARCH_MAX_PER_RUN) {
+      // Still count cheap exclusions below for an honest summary,
+      // but do not research more than asked for.
+      if (queue.length >= batch) break;
+    }
+    if (!c.name) { exclude("no_name"); processed++; continue; }
+    const key = businessKeyOf(c.name, c.city || input.city, c.website);
+    const domain = domainOf(c.website);
+    if (seenThisRun.has(key.toLowerCase()) || knownKeys.has(key.toLowerCase())) {
+      exclude("duplicate"); processed++; continue;
+    }
+    seenThisRun.add(key.toLowerCase());
+    if (stopKeys.has(key.toLowerCase()) ||
+        (domain && stopDomains.has(domain)) ||
+        (c.email && stopEmails.has(c.email))) {
+      exclude("do_not_contact"); processed++; continue;
+    }
+    if (!c.website && !c.email) { exclude("no_contact"); processed++; continue; }
+    queue.push({ ...c, businessKey: key, domain });
+    if (queue.length >= batch) break;
+  }
+
+  const CONCURRENCY = 4;
+  for (let i = 0; i < queue.length; i += CONCURRENCY) {
+    const slice = queue.slice(i, i + CONCURRENCY);
+    const results = await Promise.all(slice.map(async (c) => {
+      processed++;
+      const checks = await researchWebsite(c);
+      return { c, checks };
+    }));
+    for (const { c, checks } of results) {
+      const checkedAt = nowIso();
+      const { problemId, matchesNeed } =
+        pickProblem(c, checks, niche, input.need);
+      if (!matchesNeed) { exclude("does_not_match_need"); continue; }
+      // Email: website proof first, else the open-data listing.
+      let email = "", emailSource = "", emailPage = "", emailSnippet = "";
+      if (checks.emailFound) {
+        email = checks.emailFound.email;
+        emailSource = "Found on the business website";
+        emailPage = checks.emailFound.page;
+        emailSnippet = checks.emailFound.snippet;
+      } else if (c.email) {
+        email = c.email;
+        emailSource = `From the ${SOURCE_NAME} open-data listing`;
+        emailSnippet = "Listed as the public email in the open-data listing.";
+      }
+      if (email && stopEmails.has(email)) { exclude("do_not_contact"); continue; }
+      const label = problemId === "general" ? "General" : "True detail";
+      const confidence = identityConfidence(c, checks, input.city);
+      const chainName = KNOWN_CHAINS.some((k) =>
+        normKey(c.name).includes(k.trim()));
+      const multi = (nameCounts.get(normKey(c.name)) || 0) > 1;
+      const checkFirst = !!(c.brand || chainName || multi ||
+        confidence === "low" || !email);
+      const checkFirstReason = [
+        c.brand ? `Listing shows a brand/operator (${c.brand})` : "",
+        chainName ? "Name looks like a large chain" : "",
+        multi ? "Several places with this name were found" : "",
+        confidence === "low" ? "Could not confirm the website belongs to this business" : "",
+        !email ? "No public email found yet" : "",
+      ].filter(Boolean).join("; ");
+      const { proof, page } = proofFor(problemId, c, checks, checkedAt);
+      const { score, reasons } = scoreBusiness({
+        label, problemId, hasEmail: !!email, confidence, checkFirst });
+      kept.push({
+        candidate: c, checks, checkedAt, problemId, label, confidence,
+        checkFirst, checkFirstReason, proof, proofPage: page,
+        email, emailSource, emailPage, emailSnippet, score, reasons,
+      });
+    }
+  }
+
+  kept.sort((a, b) => b.score - a.score);
+  const saved = [];
+  for (const item of kept) {
+    const c = item.candidate;
+    const businessId = crypto.randomUUID();
+    const draftInput = {
+      name: c.name, city: c.city || input.city, nicheLabel,
+      label: item.label, problemId: item.problemId,
+      problemProof: item.proof, businessKey: c.businessKey,
+      websiteTitle: item.checks.title,
+      websiteDescription: item.checks.description,
+      copyrightYear: item.checks.copyrightYear,
+    };
+    const draft = await composeDraft(env, draftInput, user, settings);
+    try {
+      await db.prepare(
+        `INSERT INTO businesses
+           (id, run_id, created_by, business_key, niche, name, city, country,
+            address, phone, website, domain, email, email_source,
+            email_proof_page, email_proof_snippet, source, source_id, label,
+            problem_id, problem_title, problem_proof, proof_page, checked_at,
+            score, score_reasons, confidence, check_first, check_first_reason,
+            checks, website_title, website_description, status,
+            created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?)`
+      ).bind(businessId, runId, user.id, c.businessKey, nicheLabel, c.name,
+        c.city || input.city, input.country, c.address, c.phone, c.website,
+        c.domain, item.email, item.emailSource, item.emailPage,
+        item.emailSnippet, SOURCE_NAME, c.sourceId, item.label,
+        item.problemId, ideaById(item.problemId).title, item.proof,
+        item.proofPage, item.checkedAt, item.score,
+        JSON.stringify(item.reasons), item.confidence,
+        item.checkFirst ? 1 : 0, item.checkFirstReason,
+        JSON.stringify({
+          hasWebsite: item.checks.hasWebsite,
+          websiteOpens: item.checks.websiteOpens,
+          phoneFriendly: item.checks.phoneFriendly,
+          hasContactForm: item.checks.hasContactForm,
+          hasSocial: item.checks.hasSocial,
+          hasBooking: item.checks.hasBooking,
+          copyrightYear: item.checks.copyrightYear,
+          pagesChecked: item.checks.pagesChecked,
+        }),
+        item.checks.title, item.checks.description, now, now).run();
+    } catch (err) {
+      if (/unique|constraint/i.test(String(err && err.message))) {
+        exclude("duplicate"); continue;
+      }
+      throw err;
+    }
+    await db.prepare(
+      `INSERT INTO drafts (id, business_id, created_by, subject, body,
+         status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'draft', ?, ?)`
+    ).bind(crypto.randomUUID(), businessId, user.id, draft.subject,
+           draft.body, now, now).run();
+    saved.push(businessId);
+  }
+
+  const excludedCount = Object.values(excluded).reduce((a, b) => a + b, 0);
+  await db.prepare(
+    `UPDATE research_runs
+     SET status = 'done', processed_count = ?, found_count = ?,
+         kept_count = ?, excluded_count = ?, excluded_reasons = ?,
+         completed_at = ?
+     WHERE id = ?`
+  ).bind(processed, candidates.length, saved.length, excludedCount,
+         JSON.stringify(excluded), nowIso(), runId).run();
+
+  const run = await db.prepare(
+    "SELECT * FROM research_runs WHERE id = ?").bind(runId).first();
+  return { run: publicRun(run), savedIds: saved };
+}
+
+function publicRun(row) {
+  if (!row) return null;
+  let reasons = {};
+  try { reasons = JSON.parse(row.excluded_reasons || "{}"); } catch {}
+  return {
+    id: row.id, niche: row.niche, own_niche: row.own_niche,
+    city: row.city, country: row.country,
+    requested_count: row.requested_count,
+    processed_count: row.processed_count,
+    need_filter: row.need_filter, source: row.source,
+    status: row.status, found_count: row.found_count,
+    kept_count: row.kept_count, excluded_count: row.excluded_count,
+    excluded_reasons: reasons,
+    excluded_labels: EXCLUSION_LABELS,
+    batch_note: row.requested_count > RESEARCH_MAX_PER_RUN
+      ? `Large counts run in batches of ${RESEARCH_MAX_PER_RUN}. ` +
+        `This run processed up to ${RESEARCH_MAX_PER_RUN}; run research again for the next batch.`
+      : "",
+    error: row.error, created_at: row.created_at,
+    completed_at: row.completed_at,
+  };
+}
+
+function publicBusiness(row, user) {
+  let reasons = [], checks = {};
+  try { reasons = JSON.parse(row.score_reasons || "[]"); } catch {}
+  try { checks = JSON.parse(row.checks || "{}"); } catch {}
+  const mine = row.draft_id && row.draft_created_by === user.id;
+  return {
+    id: row.id, niche: row.niche, name: row.name, city: row.city,
+    country: row.country, address: row.address, phone: row.phone,
+    website: row.website, email: row.email,
+    email_source: row.email_source,
+    email_proof_page: row.email_proof_page,
+    email_proof_snippet: row.email_proof_snippet,
+    source: row.source, label: row.label,
+    problem_id: row.problem_id, problem_title: row.problem_title,
+    problem_proof: row.problem_proof, proof_page: row.proof_page,
+    checked_at: row.checked_at, score: row.score,
+    score_reasons: reasons, confidence: row.confidence,
+    check_first: !!row.check_first,
+    check_first_reason: row.check_first_reason,
+    checks, website_title: row.website_title,
+    website_description: row.website_description,
+    status: row.status, created_at: row.created_at,
+    creator_name: row.creator_name || "",
+    // Drafts belong to their creator: only the creator sees the
+    // text. Everyone else sees who holds it and its status.
+    draft: row.draft_id ? {
+      id: row.draft_id, status: row.draft_status,
+      owner_name: row.draft_owner_name || "",
+      mine: !!mine,
+      subject: mine ? row.draft_subject : "",
+      body: mine ? row.draft_body : "",
+      still_open: mine ? !!row.draft_still_open : false,
+      independent: mine ? !!row.draft_independent : false,
+      right_person: mine ? !!row.draft_right_person : false,
+      approved_at: row.draft_approved_at,
+    } : null,
+  };
+}
+
+async function listBusinesses(db, user) {
+  const { results } = await db.prepare(
+    `SELECT b.*, u.name AS creator_name,
+            d.id AS draft_id, d.created_by AS draft_created_by,
+            d.subject AS draft_subject, d.body AS draft_body,
+            d.status AS draft_status, d.still_open AS draft_still_open,
+            d.independent AS draft_independent,
+            d.right_person AS draft_right_person,
+            d.approved_at AS draft_approved_at,
+            du.name AS draft_owner_name
+     FROM businesses b
+     LEFT JOIN users u ON u.id = b.created_by
+     LEFT JOIN drafts d ON d.business_id = b.id
+     LEFT JOIN users du ON du.id = d.created_by
+     ORDER BY b.score DESC, b.created_at DESC
+     LIMIT 300`
+  ).all();
+  const runs = await db.prepare(
+    "SELECT * FROM research_runs ORDER BY created_at DESC LIMIT 5").all();
+  return {
+    businesses: results.map((r) => publicBusiness(r, user)),
+    runs: runs.results.map(publicRun),
+  };
+}
+
+async function handleResearchRun(db, env, user, request) {
+  const body = await readBody(request);
+  if (!body) return fail(400, "Please send valid details.");
+  const ownNiche = cleanText(body.own_niche, 80);
+  const nicheName = cleanText(body.niche, 80);
+  if (!ownNiche && !nicheByName(nicheName)) {
+    return fail(400, "Please pick a niche from the list, or write your own niche.");
+  }
+  const city = cleanText(body.city, 120);
+  const country = cleanText(body.country, 120);
+  if (!city) return fail(400, "Please write a city to search in.");
+  const count = Number(body.count);
+  if (!RESEARCH_COUNTS.includes(count)) {
+    return fail(400, "Please choose how many businesses: 5, 10, 20, 50, 100, 500 or 1,000.");
+  }
+  const need = String(body.need || "any");
+  if (!RESEARCH_NEEDS.includes(need)) {
+    return fail(400, "Please choose a need filter from the list.");
+  }
+  const result = await runResearch(db, env, user,
+    { niche: nicheName, ownNiche, city, country, count, need });
+  if (result.error) return fail(502, result.error);
+  const listing = await listBusinesses(db, user);
+  return json({ ok: true, run: result.run, ...listing });
+}
+
+// Draft edits/approval: creator only. Not even the owner can
+// edit another member's draft.
+async function ownDraft(db, user, id) {
+  return db.prepare(
+    `SELECT d.*, b.email AS business_email, b.domain AS business_domain,
+            b.business_key AS business_key
+     FROM drafts d JOIN businesses b ON b.id = d.business_id
+     WHERE d.id = ? AND d.created_by = ?`
+  ).bind(id, user.id).first();
+}
+
+async function handleDraftPatch(db, user, request, id) {
+  const draft = await ownDraft(db, user, id);
+  if (!draft) return fail(404, "That draft was not found on your list.");
+  const body = await readBody(request);
+  if (!body) return fail(400, "Please send valid details.");
+  const sets = [], values = [];
+  if (body.subject !== undefined) {
+    sets.push("subject = ?"); values.push(cleanText(body.subject, 200));
+  }
+  if (body.body !== undefined) {
+    const text = String(body.body ?? "").slice(0, 5000);
+    if (!text.trim()) return fail(400, "The message cannot be empty.");
+    sets.push("body = ?"); values.push(text);
+    if (draft.status === "approved") {
+      // Editing an approved draft sends it back for approval.
+      sets.push("status = 'draft'", "approved_at = NULL");
+    }
+  }
+  for (const field of ["still_open", "independent", "right_person"]) {
+    if (body[field] !== undefined) {
+      sets.push(field + " = ?"); values.push(body[field] ? 1 : 0);
+    }
+  }
+  if (!sets.length) return fail(400, "Nothing to change.");
+  sets.push("updated_at = ?"); values.push(nowIso(), id, user.id);
+  await db.prepare(
+    `UPDATE drafts SET ${sets.join(", ")} WHERE id = ? AND created_by = ?`
+  ).bind(...values).run();
+  const listing = await listBusinesses(db, user);
+  return json({ ok: true, ...listing });
+}
+
+async function handleDraftApprove(db, user, request, id) {
+  const draft = await ownDraft(db, user, id);
+  if (!draft) return fail(404, "That draft was not found on your list.");
+  const body = await readBody(request) || {};
+  const stillOpen = body.still_open !== undefined ? !!body.still_open : !!draft.still_open;
+  const independent = body.independent !== undefined ? !!body.independent : !!draft.independent;
+  const rightPerson = body.right_person !== undefined ? !!body.right_person : !!draft.right_person;
+  if (!stillOpen || !independent || !rightPerson) {
+    return fail(400,
+      "Before approving, tick all three: still open, independent, and right person.");
+  }
+  const text = body.body !== undefined ? String(body.body).slice(0, 5000) : draft.body;
+  if (!text.trim()) return fail(400, "The message cannot be empty.");
+  // A stop that arrived after research still blocks approval.
+  const stop = await db.prepare(
+    `SELECT id FROM do_not_contact
+     WHERE lower(business_key) = lower(?)
+        OR (? <> '' AND lower(email) = lower(?))
+        OR (? <> '' AND lower(domain) = lower(?))`
+  ).bind(draft.business_key, draft.business_email, draft.business_email,
+         draft.business_domain, draft.business_domain).first();
+  if (stop) {
+    return fail(403, "This business is on the do-not-contact list, so it cannot be approved.");
+  }
+  await db.prepare(
+    `UPDATE drafts
+     SET body = ?, subject = ?, still_open = 1, independent = 1,
+         right_person = 1, status = 'approved', approved_at = ?,
+         updated_at = ?
+     WHERE id = ? AND created_by = ?`
+  ).bind(text,
+         body.subject !== undefined ? cleanText(body.subject, 200) : draft.subject,
+         nowIso(), nowIso(), id, user.id).run();
+  const listing = await listBusinesses(db, user);
+  return json({ ok: true,
+    message: "Approved. Ready to send (sending step next) — nothing has been sent.",
+    ...listing });
+}
+
+async function handleDraftReject(db, user, id) {
+  const draft = await ownDraft(db, user, id);
+  if (!draft) return fail(404, "That draft was not found on your list.");
+  await db.prepare(
+    `UPDATE drafts SET status = 'rejected', approved_at = NULL, updated_at = ?
+     WHERE id = ? AND created_by = ?`
+  ).bind(nowIso(), id, user.id).run();
+  const listing = await listBusinesses(db, user);
+  return json({ ok: true, ...listing });
+}
+
+function ideasPayload() {
+  const groups = [];
+  for (const n of NICHES) {
+    let g = groups.find((x) => x.group === n.group);
+    if (!g) { g = { group: n.group, niches: [] }; groups.push(g); }
+    g.niches.push(n.name);
+  }
+  return {
+    ok: true,
+    niche_groups: groups,
+    niche_count: NICHES.length,
+    source: SOURCE_NAME,
+    ideas: IDEAS.map(({ id, title, niches, sign, cost, service, question }) =>
+      ({ id, title, niches, sign, cost, service, question,
+         status: "Still testing" })),
+  };
+}
+
 async function handleApi(request, env, url) {
   if (url.pathname === "/api/health") {
-    return json({ ok: true, app: "resultora", step: "3-gmail-connect",
-      realSendingDefault: false, gmailSetup: !!googleConfig(env) });
+    return json({ ok: true, app: "resultora", step: "4-research",
+      realSendingDefault: false, gmailSetup: !!googleConfig(env),
+      aiSetup: !!(env.AI && typeof env.AI.run === "function"),
+      researchSource: SOURCE_NAME });
   }
   if (!env.DB) {
     return fail(503, "Resultora's database is not connected yet. Owner: deploy with the D1 database bound as DB.");
@@ -932,8 +2119,10 @@ async function handleApi(request, env, url) {
 
   const knownPath =
     ["/api/me", "/api/team", "/api/gmail-accounts", "/api/do-not-contact", "/api/settings",
-     "/api/gmail/connect", "/api/gmail/callback"]
+     "/api/gmail/connect", "/api/gmail/callback",
+     "/api/ideas", "/api/businesses", "/api/research/run"]
       .includes(path) ||
+    /^\/api\/drafts\/[^/]+(\/(approve|reject))?$/.test(path) ||
     /^\/api\/team\/[^/]+\/(approve|reject|remove)$/.test(path) ||
     /^\/api\/gmail-accounts\/[^/]+$/.test(path) ||
     /^\/api\/gmail-accounts\/[^/]+\/(disconnect|test)$/.test(path);
@@ -958,6 +2147,36 @@ async function handleApi(request, env, url) {
       return action[2] === "disconnect"
         ? handleGmailDisconnect(db, env, user, id)
         : handleGmailTest(db, env, user, id);
+    }
+    return fail(405, "That action is not allowed.");
+  }
+
+  // Step 4 research: approved members only. Businesses are
+  // team-visible (so two members never email the same business);
+  // drafts belong to their creator.
+  if (path === "/api/ideas" || path === "/api/businesses" ||
+      path === "/api/research/run" ||
+      /^\/api\/drafts\/[^/]+(\/(approve|reject))?$/.test(path)) {
+    if (!isApproved(user)) return fail(403, "The owner must approve you first.");
+    if (path === "/api/ideas" && method === "GET") return json(ideasPayload());
+    if (path === "/api/businesses" && method === "GET") {
+      return json({ ok: true, ...(await listBusinesses(db, user)) });
+    }
+    if (path === "/api/research/run" && method === "POST") {
+      return handleResearchRun(db, env, user, request);
+    }
+    const draftAction = path.match(/^\/api\/drafts\/([^/]+)(?:\/(approve|reject))?$/);
+    if (draftAction) {
+      const id = decodeURIComponent(draftAction[1]);
+      if (!draftAction[2] && method === "PATCH") {
+        return handleDraftPatch(db, user, request, id);
+      }
+      if (draftAction[2] === "approve" && method === "POST") {
+        return handleDraftApprove(db, user, request, id);
+      }
+      if (draftAction[2] === "reject" && method === "POST") {
+        return handleDraftReject(db, user, id);
+      }
     }
     return fail(405, "That action is not allowed.");
   }
@@ -1185,7 +2404,8 @@ async function handleApi(request, env, url) {
   if (path.startsWith("/api/")) {
     const known = ["/api/signup", "/api/login", "/api/logout", "/api/me", "/api/team",
       "/api/gmail-accounts", "/api/do-not-contact", "/api/settings",
-      "/api/gmail/connect", "/api/gmail/callback"];
+      "/api/gmail/connect", "/api/gmail/callback",
+      "/api/ideas", "/api/businesses", "/api/research/run"];
     if (known.includes(path) || teamAction || gmailPatch ||
         /^\/api\/gmail-accounts\/[^/]+\/(disconnect|test)$/.test(path)) {
       return fail(405, "That action is not allowed.");
