@@ -2,7 +2,12 @@
 -- The Worker also runs these CREATE TABLE IF NOT EXISTS statements
 -- lazily on the first API call, so deploying is one step. This file
 -- is the readable copy of the same schema.
--- No Gmail passwords or tokens are stored anywhere.
+-- No Gmail passwords are stored anywhere. Google refresh tokens
+-- are stored only AES-GCM-encrypted (refresh_token_encrypted +
+-- token_iv); the key is a Worker secret, never in this repo.
+-- On the live database (which already has the Step 2 tables) the
+-- Worker adds the new gmail_accounts columns with additive,
+-- idempotent ALTER TABLE migrations — nothing is dropped.
 
 CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY,
@@ -52,9 +57,27 @@ CREATE TABLE IF NOT EXISTS gmail_accounts (
     CHECK (warmup_day >= 0 AND warmup_day <= 21),
   status TEXT NOT NULL DEFAULT 'not_connected'
     CHECK (status IN ('not_connected', 'connected', 'paused', 'disconnected')),
+  refresh_token_encrypted TEXT,
+  token_iv TEXT,
+  connected_at TEXT,
+  last_test_at TEXT,
+  sent_today INTEGER NOT NULL DEFAULT 0,
+  sent_date TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   UNIQUE (owner_id, email)
+);
+-- One connected Gmail belongs to one member only, team-wide.
+CREATE UNIQUE INDEX IF NOT EXISTS gmail_connected_email_idx
+  ON gmail_accounts (lower(email)) WHERE status = 'connected';
+
+-- Google sign-in state: hashed, tied to one member, single use,
+-- expires in 10 minutes.
+CREATE TABLE IF NOT EXISTS oauth_states (
+  state_hash TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL
 );
 
 -- Permanent stop list: the API only reads and adds. No update, no delete.

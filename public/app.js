@@ -1,8 +1,9 @@
 // ============================================================
-// Resultora — Step 2: real accounts
-// Sign up / log in, owner approval, team list, own Gmails list,
-// owner switches. Research, Gmail sign-in and sending come in
-// later steps. Nothing here can email a real business.
+// Resultora — Step 3: accounts + Gmail connect
+// Sign up / log in, owner approval, team list, connect your own
+// Gmails on Google's page, send a test email to yourself, owner
+// switches. Research and outreach sending come in later steps.
+// Nothing here can email a real business.
 //
 // The app talks only to its own Worker API (/api/*, same origin),
 // backed by Cloudflare D1. All safety rules are enforced on the
@@ -35,6 +36,8 @@
     settings: null,    // team_settings row (approved members)
     team: [],          // profiles list (approved members)
     gmails: [],        // own gmail_accounts rows only
+    gmailSetup: false, // Google secrets present on the server?
+    busyGmail: null,   // gmail id with a test/disconnect running
     page: "dashboard",
     authMode: "login", // or "signup"
     message: null,     // {kind: good|warn|error, text}
@@ -117,11 +120,13 @@
     return api("/api/me").then(function (data) {
       state.profile = data.profile;
       state.settings = data.settings;
+      state.gmailSetup = !!data.gmail_setup;
       if (state.profile && state.profile.status === "approved") {
         return Promise.all([api("/api/team"), api("/api/gmail-accounts")])
           .then(function (results) {
             state.team = results[0].team || [];
             state.gmails = results[1].gmail_accounts || [];
+            state.gmailSetup = !!results[1].gmail_setup;
           });
       }
       state.settings = null; state.team = []; state.gmails = [];
@@ -242,9 +247,12 @@
   function pageDashboard() {
     var approved = state.team.filter(function (m) { return m.status === "approved"; }).length;
     var pending = state.team.filter(function (m) { return m.status === "pending"; }).length;
-    var nextStep = state.gmails.length === 0
-      ? "<strong>Next step:</strong> connect your first Gmail. That comes in the next step of the build — see <strong>Start here</strong>."
-      : "<strong>Next step:</strong> pick a niche and start research. That comes in a later step of the build.";
+    var connected = state.gmails.filter(function (g) { return g.status === "connected"; });
+    var nextStep = connected.length === 0
+      ? "<strong>Next step:</strong> connect your first Gmail on the <strong>Gmail accounts</strong> page. You sign in on Google's own page."
+      : connected.every(function (g) { return !g.last_test_at; })
+        ? "<strong>Next step:</strong> send yourself a test email from the <strong>Gmail accounts</strong> page, so you can see the connection works."
+        : "<strong>Next step:</strong> pick a niche and start research. That comes in a later step of the build.";
 
     return "<h1>Hello, " + esc(firstName()) + "</h1>" +
       statusBadges() +
@@ -252,7 +260,7 @@
       '<div class="btn-row"><button class="btn small-btn" data-action="nav" data-page="starthere">Open Start here</button></div></section>' +
       '<div class="grid">' +
         '<section class="card"><div class="stat">' + approved + '</div><p class="muted">approved team members (of 9)</p></section>' +
-        '<section class="card"><div class="stat">' + state.gmails.length + ' / 10</div><p class="muted">your connected Gmails</p></section>' +
+        '<section class="card"><div class="stat">' + connected.length + ' / 10</div><p class="muted">your connected Gmails</p></section>' +
         (isOwner()
           ? '<section class="card"><div class="stat">' + pending + '</div><p class="muted">people waiting for your approval</p>' +
             (pending ? '<div class="btn-row"><button class="btn small-btn" data-action="nav" data-page="team">Review on Team page</button></div>' : "") +
@@ -267,12 +275,16 @@
   }
 
   function pageStartHere() {
+    var connected = state.gmails.filter(function (g) { return g.status === "connected"; });
+    var tested = connected.some(function (g) { return !!g.last_test_at; });
     var steps = [
-      ["Connect a Gmail", "Connect one of your own Gmails. Only you can see or use it. You can connect up to 10.", "Next step of the build"],
-      ["Send yourself a test email", "Resultora sends a test email to you, from your Gmail.", "Coming soon"],
-      ["Reply to it", "Reply to the test email from your inbox.", "Coming soon"],
-      ["See the reply in Resultora", "Your reply appears here, and the AI drafts an answer for your approval.", "Coming soon"],
-      ["Start outreach", "Pick a niche, choose which Gmail sends, approve each message, and warm up leads.", "Coming soon"],
+      ["Connect a Gmail", "Connect one of your own Gmails. Only you can see or use it. You can connect up to 10.",
+       connected.length ? ["Done", "green"] : ["Do this now", "amber"]],
+      ["Send yourself a test email", "Resultora sends a test email from your Gmail to that same Gmail, so you can see it works.",
+       tested ? ["Done", "green"] : connected.length ? ["Do this now", "amber"] : ["After step 1", ""]],
+      ["Reply to it", "Reply to the test email from your inbox.", ["Coming soon", ""]],
+      ["See the reply in Resultora", "Your reply appears here, and the AI drafts an answer for your approval.", ["Coming soon", ""]],
+      ["Start outreach", "Pick a niche, choose which Gmail sends, approve each message, and warm up leads.", ["Coming soon", ""]],
     ];
     return "<h1>Start here</h1>" +
       '<p class="muted">Five small steps. Do them in order.</p>' +
@@ -280,13 +292,25 @@
         return '<section class="card"><div class="row" style="border:0;padding:0">' +
           '<span class="step-num">' + (i + 1) + "</span>" +
           '<div style="flex:1;min-width:220px"><h3>' + esc(s[0]) + "</h3>" +
-          '<p class="muted">' + esc(s[1]) + "</p></div>" +
-          '<span class="badge amber">' + esc(s[2]) + "</span>" +
+          '<p class="muted">' + esc(s[1]) + "</p>" +
+          (i < 2 && s[2][0] !== "Done"
+            ? '<div class="btn-row"><button class="btn small-btn" data-action="nav" data-page="gmails">Open Gmail accounts</button></div>'
+            : "") +
+          "</div>" +
+          '<span class="badge ' + s[2][1] + '">' + esc(s[2][0]) + "</span>" +
           "</div></section>";
       }).join("");
   }
 
+  function gmailDate(iso) {
+    if (!iso) return "";
+    var d = new Date(iso);
+    return isNaN(d) ? "" : d.toLocaleDateString("en-GB",
+      { day: "numeric", month: "short", year: "numeric" });
+  }
+
   function pageGmails() {
+    var paused = !!(state.settings && state.settings.paused);
     var rows = state.gmails.map(function (g) {
       var limitOptions = [5, 10, 20, 30, 50, 75, 100].map(function (n) {
         return '<option value="' + n + '"' +
@@ -296,27 +320,66 @@
         limitOptions = '<option value="' + g.daily_limit + '" selected>' +
           g.daily_limit + " a day</option>" + limitOptions;
       }
+      var isConnected = g.status === "connected";
+      var busy = state.busyGmail === g.id;
+      var details = [];
+      if (isConnected && g.connected_at) details.push("connected " + gmailDate(g.connected_at));
+      if (g.last_test_at) details.push("last test " + gmailDate(g.last_test_at));
       return '<div class="row"><div style="min-width:220px;flex:1">' +
         "<strong>" + esc(g.email) + "</strong><br>" +
-        '<span class="badge">' + esc(g.status.replace("_", " ")) + "</span> " +
+        '<span class="badge' + (isConnected ? " green" : "") + '">' +
+          esc(g.status.replace("_", " ")) + "</span> " +
+        '<span class="badge">sent today ' + (g.sent_today || 0) + " / " + g.daily_limit + "</span> " +
         (g.warmup_enabled
           ? '<span class="badge amber">warm-up day ' + g.warmup_day + " of 21</span>"
           : '<span class="badge">no warm-up</span>') +
+        (details.length
+          ? '<br><span class="muted small">' + esc(details.join(" · ")) + "</span>" : "") +
+        (isConnected
+          ? '<div class="btn-row" style="margin-top:10px">' +
+            '<button class="btn small-btn" data-action="gmail-test" data-id="' + g.id + '"' +
+              (busy || paused ? " disabled" : "") + ">" +
+              (busy ? "Sending…" : "Send test to myself") + "</button>" +
+            '<button class="btn small-btn danger" data-action="gmail-disconnect" data-id="' + g.id + '"' +
+              (busy ? " disabled" : "") + ">Disconnect</button></div>"
+          : "") +
         '</div><div><label class="small" for="limit-' + g.id + '">Daily limit</label>' +
         '<select id="limit-' + g.id + '" data-gmail-limit="' + g.id + '">' +
         limitOptions + "</select></div></div>";
     }).join("");
 
+    var connectBlock;
+    if (!state.gmailSetup) {
+      connectBlock =
+        '<div class="notice warn" role="status">Gmail connect is not set up yet. ' +
+        "The owner must add the Google secrets to Resultora first (see the README). " +
+        "Nothing is broken — accounts still work.</div>" +
+        '<button class="btn" disabled>Connect a Gmail</button>';
+    } else if (state.gmails.length >= 10) {
+      connectBlock =
+        '<p class="muted">You have 10 Gmails, the maximum. Disconnect one before connecting another.</p>';
+    } else {
+      connectBlock =
+        '<a class="btn" href="/api/gmail/connect">Connect a Gmail</a>';
+    }
+
     return "<h1>Gmail accounts</h1>" +
       '<p class="muted">Your own Gmails, up to 10. Nobody else on the team can see or use them — ' +
       "not even the owner. That rule is enforced on the server.</p>" +
+      (paused
+        ? '<div class="notice warn" role="status">Paused for everyone: the owner has paused ' +
+          "all sending, so even test emails to yourself wait until the pause is lifted.</div>"
+        : "") +
       '<section class="card"><h2>Your Gmails (' + state.gmails.length + " of 10)</h2>" +
       (state.gmails.length
         ? rows
         : '<p class="muted">No Gmails connected yet.</p>') +
-      '<button class="btn" disabled>Connect a Gmail — next step</button>' +
-      '<p class="muted small">You will sign in on Google\'s own page. Resultora never sees your Gmail password. ' +
-      "When you start outreach, you will choose which Gmail sends it.</p></section>";
+      connectBlock +
+      '<p class="muted small">You sign in on Google\'s own page. Resultora never sees your Gmail password. ' +
+      "Google may warn that the app is not verified yet — that is normal while the team is testing. " +
+      "When you start outreach, you will choose which Gmail sends it.</p>" +
+      '<p class="muted small">“Send test to myself” sends one email from that Gmail to that same Gmail only. ' +
+      "It works even while Real sending is Off, and no business receives anything.</p></section>";
   }
 
   function memberRow(m, ownerActions) {
@@ -586,6 +649,40 @@
           })
           .catch(function (error) { setMessage("error", friendlyError(error)); render(); });
       }
+    } else if (action === "gmail-test") {
+      var testId = el.getAttribute("data-id");
+      state.busyGmail = testId; setMessage(null); render();
+      api("/api/gmail-accounts/" + encodeURIComponent(testId) + "/test",
+          { method: "POST" })
+        .then(function (data) {
+          state.busyGmail = null;
+          setMessage("good", data.message || "Test email sent. Check that inbox.");
+          return refresh();
+        })
+        .catch(function (error) {
+          state.busyGmail = null;
+          setMessage("error", friendlyError(error));
+          render();
+        });
+    } else if (action === "gmail-disconnect") {
+      var discId = el.getAttribute("data-id");
+      var gmail = state.gmails.filter(function (g) { return g.id === discId; })[0];
+      if (window.confirm("Disconnect " + (gmail ? gmail.email : "this Gmail") +
+          "?\n\nResultora will forget its Google connection. You can connect it again later.")) {
+        state.busyGmail = discId; setMessage(null); render();
+        api("/api/gmail-accounts/" + encodeURIComponent(discId) + "/disconnect",
+            { method: "POST" })
+          .then(function () {
+            state.busyGmail = null;
+            setMessage("good", "Gmail disconnected. Resultora has forgotten its connection.");
+            return refresh();
+          })
+          .catch(function (error) {
+            state.busyGmail = null;
+            setMessage("error", friendlyError(error));
+            render();
+          });
+      }
     } else if (action === "copy-link") {
       var input = document.getElementById("team-link");
       var done = function () { setMessage("good", "Team link copied."); render(); };
@@ -635,6 +732,37 @@
   // ----------------------------------------------------------
   // Start
   // ----------------------------------------------------------
+
+  // Coming back from Google: /#gmail?connected=... or ?error=...
+  (function readGmailReturn() {
+    var hash = window.location.hash || "";
+    if (hash.indexOf("#gmail") !== 0) return;
+    state.page = "gmails";
+    var params = new URLSearchParams(hash.slice(hash.indexOf("?") + 1));
+    var connectedEmail = params.get("connected");
+    var error = params.get("error");
+    if (connectedEmail) {
+      setMessage("good", connectedEmail + " is connected. " +
+        "Now send yourself a test email to check it works.");
+    } else if (error) {
+      var errors = {
+        cancelled: "Google sign-in was cancelled, so no Gmail was connected.",
+        state: "That Google sign-in link was old or already used. Please tap Connect a Gmail and try again.",
+        google: "Google could not finish connecting that Gmail. Please try again.",
+        no_refresh: "Google did not give Resultora permission to stay connected. " +
+          "In your Google Account, open Security, then third-party access, remove Resultora, " +
+          "then tap Connect a Gmail and try again.",
+        in_use: "That Gmail is already connected by someone on the team, so it cannot be connected again. " +
+          "Each Gmail belongs to one person.",
+        full: "You already have 10 Gmails, the maximum. Disconnect one before connecting another.",
+      };
+      setMessage("error", errors[error] || errors.google);
+    }
+    if (window.history && window.history.replaceState) {
+      window.history.replaceState(null, "",
+        window.location.pathname + window.location.search);
+    }
+  })();
 
   refresh();
 })();

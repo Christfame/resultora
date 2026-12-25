@@ -1,7 +1,11 @@
 // ============================================================
 // Resultora — Cloudflare Worker + D1 (free plan)
-// Step 2 (accounts): serves the static app in ./public and a
-// JSON API backed by the D1 database bound as env.DB.
+// Step 3 (accounts + Gmail connect): serves the static app in
+// ./public and a JSON API backed by the D1 database bound as
+// env.DB. Members connect their own Gmails with Google OAuth;
+// sign-in happens on Google's page, so the app never sees a
+// Gmail password. Google refresh tokens are stored only
+// AES-GCM-encrypted (Worker secret TOKEN_ENCRYPTION_KEY).
 //
 // Safety rules are enforced HERE, on the server, on every
 // request — never only on screen:
@@ -12,9 +16,11 @@
 // - The owner cannot be removed or demoted; nobody can promote
 //   themselves (role/status are never taken from the client).
 // - Each member's Gmail list is strictly their own rows, max
-//   10, no passwords/tokens stored.
+//   10. The same Gmail cannot be connected by two members.
 // - The do-not-contact list is permanent: read + add only.
-// - Real sending starts OFF. Nothing here can email anyone.
+// - Real sending starts OFF. The only email this step can send
+//   is a test email from a member's Gmail to that same Gmail,
+//   and Pause everyone blocks even that.
 //
 // Passwords: PBKDF2 (WebCrypto) with a per-user salt.
 // Sessions: random token in an HttpOnly cookie; only its
@@ -45,6 +51,18 @@ const SESSION_DAYS = 30;
 const SESSION_COOKIE = "resultora_session";
 const AUTH_LIMIT = 20; // attempts per window, per IP+email
 const AUTH_WINDOW_MS = 15 * 60 * 1000;
+const OAUTH_STATE_MS = 10 * 60 * 1000; // Google sign-in link life
+const TEST_LIMIT = 5; // test emails per Gmail per hour
+const TEST_WINDOW_MS = 60 * 60 * 1000;
+const GOOGLE_SCOPES = [
+  "openid",
+  "email",
+  "https://www.googleapis.com/auth/gmail.send",
+  "https://www.googleapis.com/auth/gmail.readonly",
+].join(" ");
+const GMAIL_NOT_SETUP =
+  "Gmail connect is not set up yet. Owner: add the Google secrets " +
+  "(GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, TOKEN_ENCRYPTION_KEY) to the Worker first.";
 
 const SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS users (
@@ -87,9 +105,21 @@ const SCHEMA_STATEMENTS = [
      warmup_day INTEGER NOT NULL DEFAULT 0 CHECK (warmup_day >= 0 AND warmup_day <= 21),
      status TEXT NOT NULL DEFAULT 'not_connected'
        CHECK (status IN ('not_connected','connected','paused','disconnected')),
+     refresh_token_encrypted TEXT,
+     token_iv TEXT,
+     connected_at TEXT,
+     last_test_at TEXT,
+     sent_today INTEGER NOT NULL DEFAULT 0,
+     sent_date TEXT NOT NULL DEFAULT '',
      created_at TEXT NOT NULL,
      updated_at TEXT NOT NULL,
      UNIQUE (owner_id, email)
+   )`,
+  `CREATE TABLE IF NOT EXISTS oauth_states (
+     state_hash TEXT PRIMARY KEY,
+     user_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+     created_at TEXT NOT NULL,
+     expires_at TEXT NOT NULL
    )`,
   `CREATE TABLE IF NOT EXISTS do_not_contact (
      id TEXT PRIMARY KEY,
@@ -111,6 +141,21 @@ const SCHEMA_STATEMENTS = [
    )`,
 ];
 
+// Additive migrations for the live D1, which already has the
+// Step 2 tables. Each statement is idempotent; "duplicate
+// column" / "already exists" errors are expected and ignored.
+const MIGRATION_STATEMENTS = [
+  "ALTER TABLE gmail_accounts ADD COLUMN refresh_token_encrypted TEXT",
+  "ALTER TABLE gmail_accounts ADD COLUMN token_iv TEXT",
+  "ALTER TABLE gmail_accounts ADD COLUMN connected_at TEXT",
+  "ALTER TABLE gmail_accounts ADD COLUMN last_test_at TEXT",
+  "ALTER TABLE gmail_accounts ADD COLUMN sent_today INTEGER NOT NULL DEFAULT 0",
+  "ALTER TABLE gmail_accounts ADD COLUMN sent_date TEXT NOT NULL DEFAULT ''",
+  // One connected Gmail belongs to one member only, team-wide.
+  `CREATE UNIQUE INDEX IF NOT EXISTS gmail_connected_email_idx
+     ON gmail_accounts (lower(email)) WHERE status = 'connected'`,
+];
+
 // Create tables on first API use so deploy is one step.
 const schemaReady = new WeakMap();
 function ensureSchema(db) {
@@ -118,6 +163,9 @@ function ensureSchema(db) {
     const now = new Date().toISOString();
     schemaReady.set(db, (async () => {
       await db.batch(SCHEMA_STATEMENTS.map((sql) => db.prepare(sql)));
+      for (const sql of MIGRATION_STATEMENTS) {
+        try { await db.prepare(sql).run(); } catch { /* already applied */ }
+      }
       await db.prepare(
         `INSERT OR IGNORE INTO team_settings
            (id, real_sending, paused, business_name, business_address, created_at, updated_at)
@@ -220,11 +268,22 @@ function publicSettings(row) {
   };
 }
 
+// "Today" for sent counts is the Africa/Lagos calendar day.
+function lagosDate(date = new Date()) {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Africa/Lagos", year: "numeric", month: "2-digit", day: "2-digit",
+  }).format(date);
+}
+
+// Never includes the stored (encrypted) token.
 function publicGmail(row) {
   return {
     id: row.id, email: row.email, daily_limit: row.daily_limit,
     warmup_enabled: !!row.warmup_enabled, warmup_day: row.warmup_day,
     status: row.status, created_at: row.created_at,
+    connected_at: row.connected_at || null,
+    last_test_at: row.last_test_at || null,
+    sent_today: row.sent_date === lagosDate() ? (row.sent_today || 0) : 0,
   };
 }
 
@@ -309,6 +368,97 @@ const isOwner = (u) => isApproved(u) && u.role === "owner";
 
 async function getSettings(db) {
   return db.prepare("SELECT * FROM team_settings WHERE id = 1").first();
+}
+
+// ------------------------------------------------------------
+// Google OAuth / Gmail helpers
+// Secrets come from Worker env only; names are in the README.
+// Tokens are never logged and never returned to the browser.
+// ------------------------------------------------------------
+
+function googleConfig(env) {
+  const clientId = String(env.GOOGLE_CLIENT_ID ?? "").trim();
+  const clientSecret = String(env.GOOGLE_CLIENT_SECRET ?? "").trim();
+  const keyB64 = String(env.TOKEN_ENCRYPTION_KEY ?? "").trim();
+  if (!clientId || !clientSecret || !keyB64) return null;
+  let keyBytes;
+  try { keyBytes = base64ToBytes(keyB64); } catch { return null; }
+  if (keyBytes.length !== 32) return null; // AES-256 needs 32 bytes
+  return { clientId, clientSecret, keyBytes };
+}
+
+async function encryptionKey(config) {
+  return crypto.subtle.importKey(
+    "raw", config.keyBytes, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+}
+
+async function encryptToken(config, plain) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const cipher = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv }, await encryptionKey(config),
+    new TextEncoder().encode(plain));
+  return {
+    refresh_token_encrypted: bytesToBase64(new Uint8Array(cipher)),
+    token_iv: bytesToBase64(iv),
+  };
+}
+
+async function decryptToken(config, row) {
+  const plain = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: base64ToBytes(row.token_iv) },
+    await encryptionKey(config),
+    base64ToBytes(row.refresh_token_encrypted));
+  return new TextDecoder().decode(plain);
+}
+
+function redirect(location) {
+  return withHeaders(new Response(null, {
+    status: 302, headers: { Location: location, "Cache-Control": "no-store" },
+  }));
+}
+
+const gmailRedirect = (url, params) =>
+  redirect(url.origin + "/#gmail?" + new URLSearchParams(params).toString());
+
+async function googleTokenRequest(config, fields) {
+  const res = await fetch("https://oauth2.googleapis.com/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      client_id: config.clientId,
+      client_secret: config.clientSecret,
+      ...fields,
+    }).toString(),
+  });
+  const data = await res.json().catch(() => ({}));
+  return { ok: res.ok, status: res.status, data };
+}
+
+// Fresh access token for a connected Gmail, or null. If Google
+// says the grant is gone (invalid_grant), mark the row
+// disconnected and wipe the stored token.
+async function freshAccessToken(db, config, row) {
+  let refreshToken;
+  try {
+    refreshToken = await decryptToken(config, row);
+  } catch {
+    return null;
+  }
+  const { ok, data } = await googleTokenRequest(config, {
+    grant_type: "refresh_token", refresh_token: refreshToken,
+  });
+  if (!ok || !data.access_token) {
+    if (data.error === "invalid_grant") {
+      await db.prepare(
+        `UPDATE gmail_accounts
+         SET status = 'disconnected', refresh_token_encrypted = NULL,
+             token_iv = NULL, connected_at = NULL, updated_at = ?
+         WHERE id = ?`
+      ).bind(nowIso(), row.id).run();
+    }
+    return null;
+  }
+  return data.access_token;
 }
 
 // ------------------------------------------------------------
@@ -431,9 +581,233 @@ async function handleLogout(db, request) {
   return json({ ok: true }, 200, { "Set-Cookie": sessionCookie("", 0) });
 }
 
+// GET /api/gmail/connect — start Google sign-in for this member.
+async function handleGmailConnect(db, env, url, user) {
+  const config = googleConfig(env);
+  if (!config) return fail(503, GMAIL_NOT_SETUP);
+  await db.prepare("DELETE FROM oauth_states WHERE expires_at <= ?")
+    .bind(nowIso()).run();
+  const state = bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32)));
+  const now = new Date();
+  await db.prepare(
+    "INSERT INTO oauth_states (state_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)"
+  ).bind(await sha256Hex(state), user.id, now.toISOString(),
+         new Date(now.getTime() + OAUTH_STATE_MS).toISOString()).run();
+  const params = new URLSearchParams({
+    client_id: config.clientId,
+    redirect_uri: url.origin + "/api/gmail/callback",
+    response_type: "code",
+    scope: GOOGLE_SCOPES,
+    access_type: "offline",
+    prompt: "consent select_account",
+    state,
+  });
+  return redirect("https://accounts.google.com/o/oauth2/v2/auth?" + params.toString());
+}
+
+// GET /api/gmail/callback — Google sends the member back here.
+async function handleGmailCallback(db, env, url, user) {
+  const config = googleConfig(env);
+  if (!config) return fail(503, GMAIL_NOT_SETUP);
+  const code = url.searchParams.get("code") || "";
+  const state = url.searchParams.get("state") || "";
+  if (url.searchParams.get("error") || !code || !state) {
+    return gmailRedirect(url, { error: "cancelled" });
+  }
+  // State is single-use: delete it whatever happens next.
+  const stateHash = await sha256Hex(state);
+  const stateRow = await db.prepare(
+    "SELECT * FROM oauth_states WHERE state_hash = ?").bind(stateHash).first();
+  await db.prepare("DELETE FROM oauth_states WHERE state_hash = ?")
+    .bind(stateHash).run();
+  if (!stateRow || stateRow.user_id !== user.id ||
+      Date.parse(stateRow.expires_at) <= Date.now()) {
+    return gmailRedirect(url, { error: "state" });
+  }
+
+  const token = await googleTokenRequest(config, {
+    grant_type: "authorization_code",
+    code,
+    redirect_uri: url.origin + "/api/gmail/callback",
+  });
+  if (!token.ok || !token.data.access_token) {
+    return gmailRedirect(url, { error: "google" });
+  }
+  if (!token.data.refresh_token) {
+    // Google only gives a refresh token on a fresh consent.
+    return gmailRedirect(url, { error: "no_refresh" });
+  }
+  const infoRes = await fetch("https://openidconnect.googleapis.com/v1/userinfo", {
+    headers: { Authorization: "Bearer " + token.data.access_token },
+  });
+  const info = await infoRes.json().catch(() => ({}));
+  const email = cleanEmail(info.email);
+  if (!infoRes.ok || !validEmail(email)) {
+    return gmailRedirect(url, { error: "google" });
+  }
+
+  // The same Gmail cannot be connected by two different members.
+  // (The partial unique index backs this up against races; the
+  // error never says who has it.)
+  const other = await db.prepare(
+    `SELECT id FROM gmail_accounts
+     WHERE lower(email) = ? AND owner_id <> ? AND status = 'connected'`
+  ).bind(email, user.id).first();
+  if (other) return gmailRedirect(url, { error: "in_use" });
+
+  const mine = await db.prepare(
+    "SELECT * FROM gmail_accounts WHERE owner_id = ? AND lower(email) = ?"
+  ).bind(user.id, email).first();
+  if (!mine) {
+    const countRow = await db.prepare(
+      "SELECT COUNT(*) AS n FROM gmail_accounts WHERE owner_id = ?"
+    ).bind(user.id).first();
+    if (countRow.n >= MAX_GMAILS) return gmailRedirect(url, { error: "full" });
+  }
+
+  const encrypted = await encryptToken(config, token.data.refresh_token);
+  const now = nowIso();
+  try {
+    if (mine) {
+      await db.prepare(
+        `UPDATE gmail_accounts
+         SET status = 'connected', refresh_token_encrypted = ?, token_iv = ?,
+             connected_at = ?, updated_at = ?
+         WHERE id = ? AND owner_id = ?`
+      ).bind(encrypted.refresh_token_encrypted, encrypted.token_iv,
+             now, now, mine.id, user.id).run();
+    } else {
+      await db.prepare(
+        `INSERT INTO gmail_accounts
+           (id, owner_id, email, status, refresh_token_encrypted, token_iv,
+            connected_at, created_at, updated_at)
+         VALUES (?, ?, ?, 'connected', ?, ?, ?, ?, ?)`
+      ).bind(crypto.randomUUID(), user.id, email,
+             encrypted.refresh_token_encrypted, encrypted.token_iv,
+             now, now, now).run();
+    }
+  } catch (err) {
+    if (/unique|constraint/i.test(String(err && err.message))) {
+      return gmailRedirect(url, { error: "in_use" });
+    }
+    throw err;
+  }
+  return gmailRedirect(url, { connected: email });
+}
+
+// POST /api/gmail-accounts/:id/disconnect — own rows only.
+async function handleGmailDisconnect(db, env, user, id) {
+  const row = await db.prepare(
+    "SELECT * FROM gmail_accounts WHERE id = ? AND owner_id = ?"
+  ).bind(id, user.id).first();
+  if (!row) return fail(404, "That Gmail was not found on your list.");
+  const config = googleConfig(env);
+  if (config && row.refresh_token_encrypted && row.token_iv) {
+    try {
+      const refreshToken = await decryptToken(config, row);
+      await fetch("https://oauth2.googleapis.com/revoke", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ token: refreshToken }).toString(),
+      });
+    } catch { /* best effort: still wipe our copy below */ }
+  }
+  await db.prepare(
+    `UPDATE gmail_accounts
+     SET status = 'not_connected', refresh_token_encrypted = NULL,
+         token_iv = NULL, connected_at = NULL, updated_at = ?
+     WHERE id = ? AND owner_id = ?`
+  ).bind(nowIso(), id, user.id).run();
+  const fresh = await db.prepare(
+    "SELECT * FROM gmail_accounts WHERE id = ?").bind(id).first();
+  return json({ ok: true, gmail_account: publicGmail(fresh) });
+}
+
+// POST /api/gmail-accounts/:id/test — send a test email from
+// this Gmail to that same Gmail only. Works while Real sending
+// is Off (nobody else can receive it); Pause everyone blocks it.
+async function handleGmailTest(db, env, user, id) {
+  const config = googleConfig(env);
+  if (!config) return fail(503, GMAIL_NOT_SETUP);
+  const row = await db.prepare(
+    "SELECT * FROM gmail_accounts WHERE id = ? AND owner_id = ?"
+  ).bind(id, user.id).first();
+  if (!row) return fail(404, "That Gmail was not found on your list.");
+  if (row.status !== "connected" || !row.refresh_token_encrypted) {
+    return fail(400, "Connect this Gmail first, then send the test.");
+  }
+  const settings = await getSettings(db);
+  if (settings && settings.paused) {
+    return fail(403,
+      "Paused for everyone: the owner has paused all sending, so even test emails wait. " +
+      "Ask the owner to lift the pause.");
+  }
+  // Rate limit: a few tests an hour per Gmail is plenty.
+  const key = await sha256Hex("gmail-test|" + row.id);
+  const attempt = await db.prepare(
+    "SELECT count, window_start FROM auth_attempts WHERE key_hash = ?"
+  ).bind(key).first();
+  const nowMs = Date.now();
+  if (!attempt || nowMs - Date.parse(attempt.window_start) > TEST_WINDOW_MS) {
+    await db.prepare(
+      `INSERT INTO auth_attempts (key_hash, count, window_start) VALUES (?, 1, ?)
+       ON CONFLICT(key_hash) DO UPDATE SET count = 1, window_start = excluded.window_start`
+    ).bind(key, new Date(nowMs).toISOString()).run();
+  } else if (attempt.count >= TEST_LIMIT) {
+    return fail(429, "That is enough test emails for now. Please wait an hour and try again.");
+  } else {
+    await db.prepare(
+      "UPDATE auth_attempts SET count = count + 1 WHERE key_hash = ?"
+    ).bind(key).run();
+  }
+
+  const accessToken = await freshAccessToken(db, config, row);
+  if (!accessToken) {
+    return fail(502,
+      "Google did not accept this Gmail's connection any more. Please disconnect it and connect it again.");
+  }
+  const message = [
+    "From: " + row.email,
+    "To: " + row.email,
+    "Subject: Resultora test",
+    "Content-Type: text/plain; charset=utf-8",
+    "",
+    "Hello, this is a test email from Resultora.",
+    "It was sent from your Gmail to this same Gmail, so you can see the connection works.",
+    "No business received anything.",
+  ].join("\r\n");
+  const sendRes = await fetch(
+    "https://gmail.googleapis.com/gmail/v1/users/me/messages/send", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer " + accessToken,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        raw: bytesToBase64Url(new TextEncoder().encode(message)),
+      }),
+    });
+  if (!sendRes.ok) {
+    return fail(502, "Google could not send the test email. Please try again in a few minutes.");
+  }
+  const today = lagosDate();
+  await db.prepare(
+    `UPDATE gmail_accounts
+     SET last_test_at = ?,
+         sent_today = CASE WHEN sent_date = ? THEN sent_today + 1 ELSE 1 END,
+         sent_date = ?, updated_at = ?
+     WHERE id = ? AND owner_id = ?`
+  ).bind(nowIso(), today, today, nowIso(), id, user.id).run();
+  const fresh = await db.prepare(
+    "SELECT * FROM gmail_accounts WHERE id = ?").bind(id).first();
+  return json({ ok: true, gmail_account: publicGmail(fresh),
+    message: "Test email sent to " + row.email + ". Check that inbox." });
+}
+
 async function handleApi(request, env, url) {
   if (url.pathname === "/api/health") {
-    return json({ ok: true, app: "resultora", step: "2-accounts", realSendingDefault: false });
+    return json({ ok: true, app: "resultora", step: "3-gmail-connect",
+      realSendingDefault: false, gmailSetup: !!googleConfig(env) });
   }
   if (!env.DB) {
     return fail(503, "Resultora's database is not connected yet. Owner: deploy with the D1 database bound as DB.");
@@ -457,17 +831,40 @@ async function handleApi(request, env, url) {
   if (path === "/api/logout" && method === "POST") return handleLogout(db, request);
 
   const knownPath =
-    ["/api/me", "/api/team", "/api/gmail-accounts", "/api/do-not-contact", "/api/settings"]
+    ["/api/me", "/api/team", "/api/gmail-accounts", "/api/do-not-contact", "/api/settings",
+     "/api/gmail/connect", "/api/gmail/callback"]
       .includes(path) ||
     /^\/api\/team\/[^/]+\/(approve|reject|remove)$/.test(path) ||
-    /^\/api\/gmail-accounts\/[^/]+$/.test(path);
+    /^\/api\/gmail-accounts\/[^/]+$/.test(path) ||
+    /^\/api\/gmail-accounts\/[^/]+\/(disconnect|test)$/.test(path);
   if (!knownPath) return fail(404, "Not built yet.");
 
   const user = await currentUser(db, request);
   if (!user) return fail(401, "Please log in first.");
 
+  // Gmail connect: approved members only, strictly their own Gmails.
+  if (path === "/api/gmail/connect" || path === "/api/gmail/callback" ||
+      /^\/api\/gmail-accounts\/[^/]+\/(disconnect|test)$/.test(path)) {
+    if (!isApproved(user)) return fail(403, "The owner must approve you first.");
+    if (path === "/api/gmail/connect" && method === "GET") {
+      return handleGmailConnect(db, env, url, user);
+    }
+    if (path === "/api/gmail/callback" && method === "GET") {
+      return handleGmailCallback(db, env, url, user);
+    }
+    const action = path.match(/^\/api\/gmail-accounts\/([^/]+)\/(disconnect|test)$/);
+    if (action && method === "POST") {
+      const id = decodeURIComponent(action[1]);
+      return action[2] === "disconnect"
+        ? handleGmailDisconnect(db, env, user, id)
+        : handleGmailTest(db, env, user, id);
+    }
+    return fail(405, "That action is not allowed.");
+  }
+
   if (path === "/api/me" && method === "GET") {
     return json({ ok: true, profile: publicProfile(user),
+      gmail_setup: !!googleConfig(env),
       settings: isApproved(user) ? publicSettings(await getSettings(db)) : null });
   }
   if (path === "/api/me" && method === "PATCH") {
@@ -520,7 +917,8 @@ async function handleApi(request, env, url) {
     const { results } = await db.prepare(
       "SELECT * FROM gmail_accounts WHERE owner_id = ? ORDER BY created_at ASC"
     ).bind(user.id).all();
-    return json({ ok: true, gmail_accounts: results.map(publicGmail) });
+    return json({ ok: true, gmail_setup: !!googleConfig(env),
+      gmail_accounts: results.map(publicGmail) });
   }
 
   if (path === "/api/gmail-accounts" && method === "POST") {
@@ -604,6 +1002,9 @@ async function handleApi(request, env, url) {
         return fail(400, "A Gmail can only become connected by signing in on Google's page.");
       }
       sets.push("status = ?"); values.push(status);
+      // Leaving "connected" by any route wipes the stored token.
+      sets.push("refresh_token_encrypted = NULL", "token_iv = NULL",
+                "connected_at = NULL");
     }
     if (!sets.length) return fail(400, "Nothing to change.");
     sets.push("updated_at = ?"); values.push(nowIso(), id, user.id);
@@ -683,8 +1084,10 @@ async function handleApi(request, env, url) {
 
   if (path.startsWith("/api/")) {
     const known = ["/api/signup", "/api/login", "/api/logout", "/api/me", "/api/team",
-      "/api/gmail-accounts", "/api/do-not-contact", "/api/settings"];
-    if (known.includes(path) || teamAction || gmailPatch) {
+      "/api/gmail-accounts", "/api/do-not-contact", "/api/settings",
+      "/api/gmail/connect", "/api/gmail/callback"];
+    if (known.includes(path) || teamAction || gmailPatch ||
+        /^\/api\/gmail-accounts\/[^/]+\/(disconnect|test)$/.test(path)) {
       return fail(405, "That action is not allowed.");
     }
     return fail(404, "Not built yet.");

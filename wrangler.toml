@@ -27,6 +27,9 @@ binding = "DB"
 database_name = "resultora"
 database_id = "4f3e5fed-6895-49fa-b3ad-aba0b50a4dbc"
 
-# Later steps will add server-only secrets here with:
-#   npx wrangler secret put <NAME>
+# Gmail connect needs these server-only Worker secrets:
+#   npx wrangler secret put GOOGLE_CLIENT_ID
+#   npx wrangler secret put GOOGLE_CLIENT_SECRET
+#   npx wrangler secret put TOKEN_ENCRYPTION_KEY
 # Never put secret values in this file or in the repo.
+# See README "Google setup for Gmail connect".

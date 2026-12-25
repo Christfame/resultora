@@ -1,4 +1,5 @@
-// Resultora Step 2 local checks (Cloudflare D1 version).
+// Resultora Step 3 local checks (accounts + Gmail connect).
+// Google is faked with a stub fetch — no real Google calls.
 // Run: node tests/check.mjs
 // Static checks + real API behaviour tests against a fake
 // in-memory D1 backed by node:sqlite. This does NOT touch
@@ -43,8 +44,13 @@ for (const label of ["Dashboard", "Start here", "Gmail accounts", "Team",
   check("page in menu: " + label, app.includes('label: "' + label + '"'));
 }
 check("waiting-for-approval screen", app.includes("Waiting for approval"));
-check("connect Gmail disabled / next step",
-  app.includes("Connect a Gmail — next step") && app.includes("disabled"));
+check("connect Gmail button links to Google sign-in start",
+  app.includes('href="/api/gmail/connect"') && app.includes("Connect a Gmail"));
+check("UI says plainly when Gmail connect is not set up",
+  app.includes("Gmail connect is not set up yet"));
+check("UI has test-to-myself + disconnect + pause explanation",
+  app.includes("Send test to myself") && app.includes("gmail-disconnect") &&
+  app.includes("even test emails to yourself wait"));
 check("owner switches present", app.includes("Real sending") && app.includes("Pause everyone"));
 check("wrangler serves only public/",
   wrangler.includes('directory = "./public"') && wrangler.includes('binding = "ASSETS"'));
@@ -55,9 +61,12 @@ check("wrangler D1 binding DB / database resultora (real id)",
 check("schema: one-owner index", schema.includes("users_one_owner_idx"));
 check("schema: real sending defaults OFF", /real_sending INTEGER NOT NULL DEFAULT 0/.test(schema));
 check("schema: daily limit 1..100", schema.includes("daily_limit <= 100"));
-check("schema: no gmail token/password columns",
-  !/(token|password|secret)/i.test(
+check("schema: gmail token only encrypted, no password column",
+  schema.includes("refresh_token_encrypted") && schema.includes("token_iv") &&
+  !/password/i.test(
     schema.match(/CREATE TABLE IF NOT EXISTS gmail_accounts \([\s\S]*?\n\);/)[0]));
+check("schema: oauth_states + one connected Gmail per team",
+  schema.includes("oauth_states") && schema.includes("gmail_connected_email_idx"));
 check("worker: PBKDF2 + hashed sessions + HttpOnly cookie",
   workerSrc.includes("PBKDF2") && workerSrc.includes("SHA-256") &&
   workerSrc.includes("HttpOnly") && workerSrc.includes("SameSite=Lax"));
@@ -65,6 +74,14 @@ check("worker: CSP has no external origins",
   !/cdn\.jsdelivr|supabase\.co/.test(workerSrc));
 check("README: D1 free, no Supabase setup, owner first",
   /Cloudflare D1/.test(readme) && /owner account first/i.test(readme));
+check("worker: Google scopes + secret names + AES-GCM",
+  workerSrc.includes("gmail.send") && workerSrc.includes("gmail.readonly") &&
+  workerSrc.includes("GOOGLE_CLIENT_ID") && workerSrc.includes("GOOGLE_CLIENT_SECRET") &&
+  workerSrc.includes("TOKEN_ENCRYPTION_KEY") && workerSrc.includes("AES-GCM"));
+check("README: Google setup, redirect URI, test users, honest limits",
+  readme.includes("https://resultora.christfame.workers.dev/api/gmail/callback") &&
+  /test users/i.test(readme) && /unverified app/i.test(readme) &&
+  /7 days/.test(readme) && readme.includes("wrangler secret put GOOGLE_CLIENT_SECRET"));
 
 // --- no secrets anywhere ------------------------------------
 const allText = [app, index, workerSrc, wrangler, schema, readme].join("\n");
@@ -300,6 +317,196 @@ const csrf = await worker.fetch(new Request(base + "/api/settings", {
   body: JSON.stringify({ real_sending: true }),
 }), env);
 check("cross-origin change blocked", csrf.status === 403);
+
+
+// --- Gmail connect (Step 3), Google faked --------------------
+// Missing secrets: clear setup message, no crash.
+const noSetup = await call("/api/gmail/connect", { cookie: relogin.cookie });
+check("missing Google secrets = clear 503 setup message",
+  noSetup.status === 503 && /not set up yet/.test(noSetup.data.error));
+check("me/health report gmail_setup false without secrets",
+  (await call("/api/me", { cookie: relogin.cookie })).data.gmail_setup === false &&
+  (await call("/api/health")).data.gmailSetup === false);
+
+// Fake Google: token, userinfo, send, revoke. Records everything.
+const google = { email: "owner.work@gmail.com", refresh: "refresh-secret-1",
+                 sent: [], revoked: [], tokenCalls: [] };
+globalThis.fetch = async (input, init = {}) => {
+  const url = String(input);
+  const jsonRes = (body, status = 200) => new Response(JSON.stringify(body),
+    { status, headers: { "Content-Type": "application/json" } });
+  if (url === "https://oauth2.googleapis.com/token") {
+    const fields = new URLSearchParams(init.body);
+    google.tokenCalls.push(Object.fromEntries(fields));
+    if (fields.get("grant_type") === "authorization_code") {
+      const body = { access_token: "access-1", token_type: "Bearer", expires_in: 3600 };
+      if (google.refresh) body.refresh_token = google.refresh;
+      return jsonRes(body);
+    }
+    return jsonRes({ access_token: "access-2", token_type: "Bearer", expires_in: 3600 });
+  }
+  if (url === "https://openidconnect.googleapis.com/v1/userinfo") {
+    return jsonRes({ email: google.email, email_verified: true });
+  }
+  if (url === "https://gmail.googleapis.com/gmail/v1/users/me/messages/send") {
+    google.sent.push(JSON.parse(init.body));
+    return jsonRes({ id: "msg-1" });
+  }
+  if (url === "https://oauth2.googleapis.com/revoke") {
+    google.revoked.push(new URLSearchParams(init.body).get("token"));
+    return jsonRes({});
+  }
+  throw new Error("Unexpected fetch in tests: " + url);
+};
+// Test-only fake secrets (never real values).
+env.GOOGLE_CLIENT_ID = "test-client-id";
+env.GOOGLE_CLIENT_SECRET = "test-client-secret";
+env.TOKEN_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString("base64");
+
+async function rawCall(path, { method = "GET", cookie } = {}) {
+  const headers = {};
+  if (cookie) headers.Cookie = cookie;
+  return worker.fetch(new Request(base + path, { method, headers }), env);
+}
+async function connectState(cookie) {
+  const res = await rawCall("/api/gmail/connect", { cookie });
+  const location = res.headers.get("Location") || "";
+  return { res, location, state: new URL(location).searchParams.get("state") };
+}
+
+// Connect redirect: right Google URL and params.
+const connect = await connectState(relogin.cookie);
+const connectUrl = new URL(connect.location);
+check("connect redirects to Google with offline consent + scopes",
+  connect.res.status === 302 &&
+  connectUrl.origin + connectUrl.pathname === "https://accounts.google.com/o/oauth2/v2/auth" &&
+  connectUrl.searchParams.get("client_id") === "test-client-id" &&
+  connectUrl.searchParams.get("redirect_uri") === base + "/api/gmail/callback" &&
+  connectUrl.searchParams.get("response_type") === "code" &&
+  connectUrl.searchParams.get("access_type") === "offline" &&
+  connectUrl.searchParams.get("prompt") === "consent select_account" &&
+  connectUrl.searchParams.get("scope") ===
+    "openid email https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/gmail.readonly" &&
+  !!connect.state);
+
+// Pending member cannot connect.
+const pendingLogin = await call("/api/login", { method: "POST",
+  body: { email: "person4@example.com", password: "person-pass-123" } });
+check("pending member blocked from Gmail connect",
+  (await rawCall("/api/gmail/connect", { cookie: pendingLogin.cookie })).status === 403);
+
+// State mismatch rejected (and does not consume the real state).
+const badState = await rawCall(
+  "/api/gmail/callback?code=abc&state=not-the-real-state", { cookie: relogin.cookie });
+check("callback state mismatch rejected",
+  badState.status === 302 &&
+  (badState.headers.get("Location") || "").includes("error=state"));
+
+// Happy path callback: encrypted token stored, never plain/returned.
+google.email = "Owner.Work@Gmail.com";
+const callback = await rawCall(
+  `/api/gmail/callback?code=auth-code&state=${connect.state}`,
+  { cookie: relogin.cookie });
+check("callback connects Gmail and redirects back with success flag",
+  callback.status === 302 &&
+  (callback.headers.get("Location") || "").includes("#gmail?connected=owner.work%40gmail.com"));
+const connectedRow = DB._raw.prepare(
+  "SELECT * FROM gmail_accounts WHERE email = 'owner.work@gmail.com'").get();
+check("refresh token stored encrypted, not plain",
+  connectedRow.status === "connected" &&
+  connectedRow.refresh_token_encrypted &&
+  !connectedRow.refresh_token_encrypted.includes("refresh-secret-1") &&
+  !!connectedRow.token_iv && !!connectedRow.connected_at);
+const ownerGmails = await call("/api/gmail-accounts", { cookie: relogin.cookie });
+check("gmail list shows connected + sent_today, never tokens",
+  ownerGmails.data.gmail_setup === true &&
+  ownerGmails.data.gmail_accounts.length === 1 &&
+  ownerGmails.data.gmail_accounts[0].status === "connected" &&
+  ownerGmails.data.gmail_accounts[0].sent_today === 0 &&
+  !JSON.stringify(ownerGmails.data).includes("refresh-secret") &&
+  !JSON.stringify(ownerGmails.data).includes("token"));
+const ownerGmailId = ownerGmails.data.gmail_accounts[0].id;
+
+// State is single-use.
+const replay = await rawCall(
+  `/api/gmail/callback?code=auth-code&state=${connect.state}`,
+  { cookie: relogin.cookie });
+check("callback state cannot be replayed",
+  (replay.headers.get("Location") || "").includes("error=state"));
+
+// Same Gmail cannot be connected by a second member.
+const memberConnect = await connectState(member.cookie);
+google.email = "owner.work@gmail.com";
+google.refresh = "refresh-secret-2";
+const inUse = await rawCall(
+  `/api/gmail/callback?code=auth-code&state=${memberConnect.state}`,
+  { cookie: member.cookie });
+check("same Gmail second member rejected (no who revealed)",
+  (inUse.headers.get("Location") || "").includes("error=in_use"));
+
+// 11th Gmail rejected (member already has 10 shell rows).
+const memberConnect2 = await connectState(member.cookie);
+google.email = "member.new@gmail.com";
+const full = await rawCall(
+  `/api/gmail/callback?code=auth-code&state=${memberConnect2.state}`,
+  { cookie: member.cookie });
+check("11th connected Gmail rejected (max 10)",
+  (full.headers.get("Location") || "").includes("error=full"));
+
+// Missing refresh token: friendly remove-access-and-retry error.
+const ownerConnect2 = await connectState(relogin.cookie);
+google.email = "owner.second@gmail.com";
+google.refresh = null;
+const noRefresh = await rawCall(
+  `/api/gmail/callback?code=auth-code&state=${ownerConnect2.state}`,
+  { cookie: relogin.cookie });
+check("no refresh token = friendly retry error, nothing stored",
+  (noRefresh.headers.get("Location") || "").includes("error=no_refresh") &&
+  !DB._raw.prepare("SELECT id FROM gmail_accounts WHERE email='owner.second@gmail.com'").get());
+google.refresh = "refresh-secret-1";
+
+// Owner cannot see/disconnect/test a member's Gmail.
+check("owner cannot disconnect/test member's gmail (404)",
+  (await call(`/api/gmail-accounts/${g1.data.gmail_account.id}/disconnect`,
+    { method: "POST", cookie: relogin.cookie })).status === 404 &&
+  (await call(`/api/gmail-accounts/${g1.data.gmail_account.id}/test`,
+    { method: "POST", cookie: relogin.cookie })).status === 404 &&
+  !ownerGmails.data.gmail_accounts.some((g) => g.email === "member.work@gmail.com"));
+
+// Test send: only to self, counts, works while Real sending Off.
+const testSend = await call(`/api/gmail-accounts/${ownerGmailId}/test`,
+  { method: "POST", cookie: relogin.cookie });
+const rawSent = Buffer.from(google.sent[0].raw, "base64url").toString("utf8");
+check("test email sent only to that same Gmail + counted",
+  testSend.status === 200 && google.sent.length === 1 &&
+  rawSent.includes("From: owner.work@gmail.com") &&
+  rawSent.includes("To: owner.work@gmail.com") &&
+  rawSent.includes("Subject: Resultora test") &&
+  testSend.data.gmail_account.sent_today === 1 &&
+  !!testSend.data.gmail_account.last_test_at);
+
+// Pause everyone blocks even test emails.
+await call("/api/settings", { method: "PATCH", cookie: relogin.cookie, body: { paused: true } });
+const pausedTest = await call(`/api/gmail-accounts/${ownerGmailId}/test`,
+  { method: "POST", cookie: relogin.cookie });
+check("pause everyone blocks test email",
+  pausedTest.status === 403 && /Paused for everyone/.test(pausedTest.data.error) &&
+  google.sent.length === 1);
+await call("/api/settings", { method: "PATCH", cookie: relogin.cookie, body: { paused: false } });
+
+// Disconnect revokes at Google and wipes the stored token.
+const disconnect = await call(`/api/gmail-accounts/${ownerGmailId}/disconnect`,
+  { method: "POST", cookie: relogin.cookie });
+const wipedRow = DB._raw.prepare(
+  "SELECT * FROM gmail_accounts WHERE id = ?").get(ownerGmailId);
+check("disconnect revokes + wipes token",
+  disconnect.status === 200 &&
+  disconnect.data.gmail_account.status === "not_connected" &&
+  google.revoked.includes("refresh-secret-1") &&
+  wipedRow.refresh_token_encrypted === null && wipedRow.token_iv === null);
+check("test after disconnect refused",
+  (await call(`/api/gmail-accounts/${ownerGmailId}/test`,
+    { method: "POST", cookie: relogin.cookie })).status === 400);
 
 console.log(failures === 0 ? "\nAll checks passed." : "\n" + failures + " check(s) FAILED.");
 process.exit(failures === 0 ? 0 : 1);

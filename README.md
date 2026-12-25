@@ -5,10 +5,10 @@ business may be missing, and start a friendly, honest conversation by
 email. Conversation comes first, never a sales pitch. The goal is to
 help businesses earn more in 2027 and after.
 
-**This is Step 2: real accounts.** The preview (made-up data) was
-approved first. This step adds sign-up / log-in, owner approval, the
-team list, each member's private Gmail list (shell only), and the
-owner's **Real sending On/Off** + **Pause everyone** switches.
+**This is Step 3: accounts + Gmail connect.** The preview (made-up
+data) was approved first, then real accounts (Step 2). This step adds
+connecting each member's own Gmails with Google sign-in, plus a
+test email from a member's Gmail **to that same Gmail only**.
 **Nothing in this step can email a real business.**
 
 Everything runs on **Cloudflare's free plan** — Workers for hosting
@@ -27,7 +27,9 @@ Cloudflare Worker (worker.js)
   -> serves public/ only, adds security headers
   -> /api/health, /api/signup, /api/login, /api/logout,
      /api/me, /api/team, /api/gmail-accounts,
+     /api/gmail/connect, /api/gmail/callback,
      /api/do-not-contact, /api/settings
+  -> Google OAuth + Gmail API (server-side only)
 ```
 
 | File | What it is |
@@ -49,10 +51,15 @@ Cloudflare Worker (worker.js)
   do-not-contact list.
 - Each member's Gmail list is **strictly their own rows** — not even
   the team owner can see or use another member's Gmails. Maximum
-  **10 Gmails per member**. Daily limit 1–100 (default 100), warm-up
-  fields, status shell. No passwords or tokens are stored, and
-  nobody can fake a "connected" Gmail through the API — connecting
-  happens on Google's own page in a later step.
+  **10 Gmails per member**, and the **same Gmail cannot be connected
+  by two different members**. Daily limit 1–100 (default 100),
+  warm-up fields, sent-today count (Africa/Lagos day). Sign-in
+  happens on **Google's own page**; Resultora never sees a Gmail
+  password, and nobody can fake a "connected" Gmail through the API.
+  Google refresh tokens are stored only **AES-GCM-encrypted** with
+  the `TOKEN_ENCRYPTION_KEY` Worker secret, and are never returned
+  to the browser or logged. Disconnecting revokes the token at
+  Google (best effort) and wipes the stored copy.
 - Only the owner can approve / reject / remove people and change
   Real sending / Pause everyone. The owner **cannot be removed or
   rejected**, there can only ever be **one owner**, and role/status
@@ -65,11 +72,17 @@ Cloudflare Worker (worker.js)
   token's SHA-256 hash is stored. Log-in errors are generic, and
   sign-up/log-in are rate-limited.
 
+- The only email this step can send is **"Send test to myself"**:
+  from a member's connected Gmail **to that same Gmail**, max 5 per
+  hour per Gmail. It works while Real sending is Off (no business
+  can receive it), but **Pause everyone blocks even test emails**.
+
 **Honest limits of this step:** there is no email verification and no
 password-reset email yet. The owner's approval is the gate: a new
 account sees nothing until the owner approves it. If someone forgets
-their password, the owner removes them and they sign up again (a
-proper reset flow comes with the Gmail step).
+their password, the owner removes them and they sign up again.
+Google sign-in also has testing-mode limits — see the Google setup
+section below.
 
 ## Deploy (owner, in this order)
 
@@ -94,6 +107,67 @@ proper reset flow comes with the Gmail step).
 4. **Share the team link** — Team page → Copy link. Each person
    creates an account; approve them on the Team page.
 
+## Google setup for Gmail connect (owner, one time)
+
+Gmail connect needs three Worker secrets. Until they are set, the app
+still works and the Gmail accounts page clearly says Gmail connect is
+not set up yet — nothing crashes.
+
+1. Go to [Google Cloud Console](https://console.cloud.google.com/)
+   and create a project, e.g. **Resultora**.
+2. **APIs & Services → Library**: search for **Gmail API** and enable it.
+3. **APIs & Services → OAuth consent screen**:
+   - User type: **External**. Fill in the app name (Resultora) and
+     your email where asked.
+   - Add the scopes Resultora asks for (below).
+   - **Test users**: add every Gmail your team will connect
+     (up to 10 per member). In Testing status, only these test
+     users can connect.
+   - Leave the publishing status as **Testing** for now.
+4. **APIs & Services → Credentials → Create credentials → OAuth
+   client ID**:
+   - Application type: **Web application**.
+   - Authorized redirect URI (exact):
+     `https://resultora.christfame.workers.dev/api/gmail/callback`
+   - Create it and copy the **Client ID** and **Client secret**.
+5. Make an encryption key (32 random bytes, base64) on your computer:
+   `openssl rand -base64 32`
+6. Put all three values in as **Worker secrets** — never in this repo:
+   ```sh
+   npx wrangler secret put GOOGLE_CLIENT_ID
+   npx wrangler secret put GOOGLE_CLIENT_SECRET
+   npx wrangler secret put TOKEN_ENCRYPTION_KEY
+   ```
+   (Or Cloudflare dashboard → Workers → resultora → Settings →
+   Variables and Secrets → add each as a **Secret**.)
+7. Deploy the Worker again, log in, open **Gmail accounts**, and tap
+   **Connect a Gmail**. You sign in on Google's page and approve.
+   Then tap **Send test to myself** and check that inbox.
+
+**Scopes Resultora asks Google for, and why:**
+
+| Scope | Why |
+| --- | --- |
+| `openid`, `email` | Know which Gmail was connected. |
+| `https://www.googleapis.com/auth/gmail.send` | Send email from that Gmail (test to self now; approved outreach later). |
+| `https://www.googleapis.com/auth/gmail.readonly` | Read replies to emails the app sent (later step). |
+
+**Honest Google limits while the consent screen is in Testing:**
+
+- Google shows an **"unverified app" warning** during sign-in.
+  Team members tap **Advanced → Go to Resultora (unsafe)** to
+  continue. That is normal in Testing; it does not mean anything
+  is broken.
+- Only the **test users** you listed can connect. Anyone else is
+  refused by Google.
+- Refresh tokens for sensitive/restricted scopes (Gmail send/read
+  count) **expire after 7 days** in Testing status, so a connected
+  Gmail may need reconnecting about once a week until the app is
+  published and verified by Google. Resultora will say so plainly
+  and the member just taps Connect again.
+- Publishing + Google verification is a later step, before wider use.
+
+
 ## Run locally
 
 ```sh
@@ -110,10 +184,14 @@ node tests/check.mjs
 
 ## Security notes
 
-- No secrets in this repo. Later secrets (Google OAuth, etc.) go in
+- No secrets in this repo. `GOOGLE_CLIENT_ID`,
+  `GOOGLE_CLIENT_SECRET` and `TOKEN_ENCRYPTION_KEY` live only as
   Cloudflare Worker secrets (`npx wrangler secret put <NAME>`).
-- Members will sign in to Gmail on **Google's own page** (later step).
-  Resultora never sees a Gmail password.
+  If `TOKEN_ENCRYPTION_KEY` is ever changed, already-connected
+  Gmails must be disconnected and connected again.
+- Members sign in to Gmail on **Google's own page**. Resultora never
+  sees a Gmail password. OAuth state is random, hashed, tied to the
+  member, single-use, and expires in 10 minutes.
 - Only replies to emails the app sent will be opened (later step).
 - The Worker sets a same-origin Content-Security-Policy and other
   security headers, and serves only `public/` — the schema file and
@@ -121,8 +199,6 @@ node tests/check.mjs
 
 ## Not built yet
 
-- Gmail connection (Google sign-in / OAuth) — the Gmail accounts page
-  shows your rows and a disabled "Connect a Gmail — next step" button.
 - Business research (Overture Maps first; never copied lists from
   Google Maps, Yelp, LinkedIn or Facebook).
 - The niche AI agents, message drafting, sending, follow-ups
