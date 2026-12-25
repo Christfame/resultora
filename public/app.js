@@ -496,8 +496,11 @@
   function pageTeam() {
     var pending = state.team.filter(function (m) { return m.status === "pending"; });
     var html = "<h1>Team</h1>" +
-      '<p class="muted">' + state.team.length + " of 9 seats used. " +
-      "New people see nothing until the owner approves them.</p>";
+      '<p class="muted">' + state.team.length + " people on the team. " +
+      "There is no member limit — as many people can join as the owner approves. " +
+      "New people see nothing until the owner approves them. " +
+      "Every approved member researches, approves and sends their own messages themselves; " +
+      "the owner does not approve members' messages.</p>";
 
     if (isOwner()) {
       html += '<section class="card"><h2>Team link</h2>' +
@@ -868,7 +871,8 @@
         (approved && connectedGmails().length && !busy ? "" : " disabled") + ">" +
         (busy === "send-all" ? "Sending one by one…" : "Send all approved") +
         "</button></div>" +
-      '<p class="muted small">Copy all research gives the research to another AI. ' +
+      '<p class="muted small">These are YOUR drafts — every member approves and sends ' +
+      "their own messages themselves. Copy all research gives the research to another AI. " +
       "Approve all ticks still open / independent / right person for your drafts with an email. " +
       "Send all approved sends them one by one from the Gmail above, respecting limits, pause and the stop list. " +
       "Nothing sends without your confirm.</p>" +
@@ -914,6 +918,25 @@
     if (noticed.length) {
       lines.push("What Resultora noticed:");
       noticed.forEach(function (n) { lines.push("- " + n); });
+    }
+    if (b.detail) {
+      var det = b.detail;
+      lines.push("", "Full details & pitch:");
+      if (det.about && det.about.opening_hours) {
+        lines.push("Opening hours: " + det.about.opening_hours);
+      }
+      lines.push("What they HAVE (proven):");
+      (det.have || []).forEach(function (n) { lines.push("- " + n); });
+      lines.push("What they DON'T have (not found on pages checked):");
+      (det.missing || []).forEach(function (n) { lines.push("- " + n); });
+      if (det.pitch) {
+        lines.push("Pitch this:",
+          "- Service/idea: " + (det.pitch.service || "") +
+            (det.pitch.idea_title ? " — " + det.pitch.idea_title : ""),
+          "- Why it may earn them more: " + (det.pitch.why || ""),
+          "- First question: " + (det.pitch.first_question || ""),
+          "- Free offer: " + (det.pitch.free_offer || ""));
+      }
     }
     if (b.website_title) lines.push("Website title: " + b.website_title);
     if (b.website_description) lines.push("Website description: " + b.website_description);
@@ -993,6 +1016,64 @@
       '">Auto-fill draft</button></div>';
   }
 
+
+  function detailListHtml(title, items) {
+    if (!items || !items.length) {
+      return "<h4>" + esc(title) + '</h4><p class="muted small">Nothing proven here yet.</p>';
+    }
+    return "<h4>" + esc(title) + "</h4><ul>" + items.map(function (item) {
+      return "<li>" + esc(item) + "</li>";
+    }).join("") + "</ul>";
+  }
+
+  // Expandable full details & pitch: about / have / don't have /
+  // pitch this / proof. Server builds it from proven signals only.
+  function detailPanelHtml(b) {
+    var d = b.detail;
+    if (!d) return "";
+    var a = d.about || {}, pitch = d.pitch || {}, proof = d.proof || {};
+    var aboutRows = [
+      ["Niche", a.niche],
+      ["City", [a.city, a.country].filter(Boolean).join(", ")],
+      ["Address", a.address || "not listed"],
+      ["Website", a.website || "none listed"],
+      ["Email", a.email || "none found (never guess an email)"],
+      ["Phone", a.phone || "not listed"],
+      ["Opening hours", a.opening_hours || "not found on pages checked"],
+      ["Source", a.source],
+      ["Checked", (a.checked_at || "").slice(0, 10)],
+      ["Identity confidence", a.confidence +
+        (a.check_first ? " · CHECK FIRST: " + (a.check_first_reason || "") : "")],
+    ].filter(function (row) { return row[1]; });
+    return '<details class="detail-panel"><summary><strong>Full details &amp; pitch</strong> — ' +
+      "what they have, what they don't have, and what you can pitch</summary>" +
+      "<h4>About</h4><ul>" + aboutRows.map(function (row) {
+        return "<li><strong>" + esc(row[0]) + ":</strong> " + esc(row[1]) + "</li>";
+      }).join("") + "</ul>" +
+      (a.website_description
+        ? '<p class="muted small">Website says: ' + esc(a.website_description) + "</p>" : "") +
+      detailListHtml("What they HAVE (proven)", d.have) +
+      detailListHtml("What they DON'T have (not found on pages checked)", d.missing) +
+      "<h4>Pitch this</h4><ul>" +
+      "<li><strong>Service/idea:</strong> " + esc(pitch.service || "") +
+        (pitch.idea_title ? " — " + esc(pitch.idea_title) : "") + "</li>" +
+      "<li><strong>Why it may earn them more:</strong> " + esc(pitch.why || "") + "</li>" +
+      "<li><strong>What the owner cares about:</strong> " + esc(pitch.owner_cares || "") + "</li>" +
+      "<li><strong>First question:</strong> " + esc(pitch.first_question || "") + "</li>" +
+      "<li><strong>Free offer:</strong> " + esc(pitch.free_offer || "") + "</li></ul>" +
+      "<h4>Proof</h4><ul>" +
+      "<li><strong>Label:</strong> " + esc(proof.label || b.label) + "</li>" +
+      "<li><strong>Problem:</strong> " + esc(proof.problem_title || b.problem_title) + "</li>" +
+      "<li>" + esc(proof.problem_proof || b.problem_proof) + "</li>" +
+      (proof.proof_page
+        ? "<li><strong>Proof page:</strong> " + esc(proof.proof_page) + "</li>" : "") +
+      "<li><strong>Checked:</strong> " + esc((proof.checked_at || b.checked_at || "").slice(0, 10)) + "</li>" +
+      "<li><strong>Score " + (proof.score != null ? proof.score : b.score) + ":</strong> " +
+        esc((proof.score_reasons || b.score_reasons || []).join(" ")) + "</li></ul>" +
+      '<p class="muted small">“Not found” means not found on the pages checked — ' +
+      "never claim it exists nowhere.</p></details>";
+  }
+
   function businessCard(b) {
     var labelBadge = b.label === "True detail"
       ? '<span class="badge green">True detail</span>'
@@ -1062,11 +1143,30 @@
                 : "") +
               '<p class="muted small">Approve &amp; send ticks approval and sends in one go after you confirm ' +
               "the exact From, To, subject and message. Daily and warm-up limits are checked on the server.</p>");
-    } else if (draft) {
+    } else if (b.contacted || b.status === "contacted") {
       draftHtml = '<hr style="border-color:var(--border)">' +
-        '<p class="muted">Draft held by ' + esc(draft.owner_name || "a team member") +
-        " (" + esc(draft.status) + "). Only they can edit or approve it, " +
-        "so two people never email the same business.</p>";
+        '<p><span class="badge green">Another member already contacted</span></p>' +
+        '<p class="muted">This business has already been emailed by the team' +
+        (b.contacted_by_name ? " (" + esc(b.contacted_by_name) + ")" : "") +
+        ", so nobody can email it again. Follow-ups belong to the sender.</p>";
+    } else {
+      var others = (b.other_drafts || []).map(function (o) {
+        return (o.owner_name || "a team member") + " (" + o.status + ")";
+      });
+      draftHtml = '<hr style="border-color:var(--border)">' +
+        "<h3>Your message</h3>" +
+        '<p class="muted">You do not have your own draft for this business yet. ' +
+        "Make one from the research above, then approve and send it yourself " +
+        "from your Gmail — the owner does not need to approve your message.</p>" +
+        (others.length
+          ? '<p class="muted small">Also working on it: ' + esc(others.join(", ")) +
+            ". Their draft does not block yours; whoever sends first contacts the business, " +
+            "and then nobody else can email it.</p>"
+          : "") +
+        '<div class="btn-row"><button class="btn" data-action="make-my-message" data-id="' +
+        b.id + '"' + (state.busyDraft === b.id ? " disabled" : "") + ">" +
+        (state.busyDraft === b.id ? "Crafting your message…" : "Make my message") +
+        "</button></div>";
     }
 
     return '<section class="card">' +
@@ -1092,7 +1192,7 @@
           (b.email_proof_snippet ? '<br>“' + esc(b.email_proof_snippet) + '”' : "") +
           "</span></p>"
         : '<p class="muted">No public email found yet. We never guess an email.</p>') +
-      noticedHtml(b) +
+      noticedHtml(b) + detailPanelHtml(b) +
       "<h3>" + esc(b.problem_title) + "</h3>" +
       "<p>" + esc(b.problem_proof) + "</p>" +
       (b.proof_page
@@ -1811,11 +1911,11 @@
         updateProfileStatus(el.getAttribute("data-id"), "rejected");
       }
     } else if (action === "remove") {
-      if (window.confirm("Remove this person completely? This frees one of the 9 seats.")) {
+      if (window.confirm("Remove this person completely?")) {
         api("/api/team/" + encodeURIComponent(el.getAttribute("data-id")) + "/remove",
             { method: "POST" })
           .then(function () {
-            setMessage("good", "Person removed. The seat is free.");
+            setMessage("good", "Person removed.");
             return refresh();
           })
           .catch(function (error) { setMessage("error", friendlyError(error)); render(); });
@@ -1924,6 +2024,23 @@
         })
         .catch(function (error) {
           state.busyBulk = null;
+          setMessage("error", friendlyError(error)); render();
+        });
+    } else if (action === "make-my-message") {
+      var makeBizId = el.getAttribute("data-id");
+      state.busyDraft = makeBizId; setMessage(null); render();
+      api("/api/businesses/" + encodeURIComponent(makeBizId) + "/my-draft",
+          { method: "POST" })
+        .then(function (data) {
+          state.busyDraft = null;
+          state.businesses = data.businesses || state.businesses;
+          state.runs = data.runs || state.runs;
+          setMessage("good", data.message ||
+            "Your own draft is ready. Approve and send it yourself.");
+          render();
+        })
+        .catch(function (error) {
+          state.busyDraft = null;
           setMessage("error", friendlyError(error)); render();
         });
     } else if (action === "draft-paste") {

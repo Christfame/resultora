@@ -33,6 +33,7 @@ Cloudflare Worker (worker.js)
      /api/do-not-contact, /api/settings,
      /api/ideas, /api/businesses, /api/research/run,
      /api/drafts/:id (edit), /api/drafts/:id/approve|reject|send|regenerate,
+     /api/businesses/:id/my-draft (make my own message),
      /api/follow-ups, /api/replies, /api/replies/check,
      /api/reports, /api/dashboard, /api/free-check, /api/test-ai,
      /api/feedback, /api/lessons, /api/me/password|sessions
@@ -55,7 +56,8 @@ Cloudflare Worker (worker.js)
 
 ## Accounts and safety rules (enforced on the server)
 
-- One owner, **maximum 9 people in total**.
+- One owner, **unlimited members** — as many people can join as
+  the owner approves. There is no member cap.
 - The **first account created becomes owner + approved**. Everyone
   after that is member + **pending** and sees only a
   "Waiting for approval" screen until the owner approves them.
@@ -74,7 +76,12 @@ Cloudflare Worker (worker.js)
   to the browser or logged. Disconnecting revokes the token at
   Google (best effort) and wipes the stored copy.
 - Only the owner can approve / reject / remove people and change
-  Real sending / Pause everyone. The owner **cannot be removed or
+  Real sending / Pause everyone (and the business name/address).
+  **Every approved member sends themselves:** each member can
+  research, craft/regenerate/paste, tick, approve their own
+  drafts, **Approve & send**, **Approve all** and **Send all
+  approved** from their own connected Gmail. The owner does
+  **not** approve members' messages. The owner **cannot be removed or
   rejected**, there can only ever be **one owner**, and role/status
   are never taken from the browser, so nobody can promote themselves.
 - The do-not-contact list is **permanent**: approved members can read
@@ -241,10 +248,28 @@ How a run works:
    today's limit and warm-up status), confirms the exact
    recipient/subject/body, and taps Send. Editing an
    approved draft sends it back to draft. Businesses are
-   team-visible so two members never email the same business;
-   drafts belong to their creator — not even the owner can read or
-   edit another member's draft text. A stop-list entry added after
-   research still blocks approval.
+   team-visible (research dedupe is team-wide) and **each member
+   has their own draft per business** (`UNIQUE (business_id,
+   created_by)`): on any uncontacted business a member without a
+   draft taps **Make my message** and Draft Engine v2 crafts
+   their own draft from the stored research/signals. Drafts
+   belong to their creator — not even the owner can read or edit
+   another member's draft text; other members see only who is
+   working on it. Once **any** member sends, the business is
+   contacted for the whole team (“Another member already
+   contacted”) and nobody can email it again; the permanent stop
+   list blocks everyone. A stop-list entry added after research
+   still blocks approval.
+8. Every business card has an expandable **Full details & pitch**
+   panel in simple sections: **About** (niche, city/address,
+   website, email, phone, source, checked date, opening hours if
+   found), **What they HAVE** (proven signals present), **What
+   they DON'T have** (not found on pages checked), **Pitch this**
+   (service/idea, why it may earn them more, first question, free
+   check offer) and **Proof** (problem, page, date, label, score
+   reasons). Built only from stored proven signals — nothing is
+   invented, and “not found” never claims it exists nowhere.
+   Copy research includes have / missing / pitch.
 
 The **Ideas library** page lists every check/idea (sign to look
 for, what it may cost them, service that helps, one first
@@ -255,7 +280,11 @@ owner or the creator can edit or switch an idea off. About
 1 business in 5 gets a newer-idea test draft, labelled as such.
 
 **Deploy notes:** no manual database migration — the Worker
-creates all tables itself on the first API call (additive only,
+creates all tables itself on the first API call (additive only;
+older databases whose `drafts` table has `business_id UNIQUE`
+are rebuilt in one batch to `UNIQUE (business_id, created_by)`,
+preserving every draft row and restoring `sent_emails.draft_id`
+links),
 including `sent_emails`, `follow_ups`, `replies`, `feedback`,
 `ideas`, `ai_lessons` and the extra columns). Keep the D1, AI
 and secret bindings. **Cron:** `wrangler.toml` declares
@@ -298,7 +327,8 @@ businesses and may keep fewer after exclusions/need filtering.
   business) and **Copy all research** (top, businesses with email
   first, capped) copy clean plain text — business, niche,
   city/address, website, email, phone, source, label, proven
-  problem + proof + page + date, noticed signals, current draft —
+  problem + proof + page + date, noticed signals, full details
+  (have / missing / pitch), current draft —
   plus a ready prompt for another AI (solid personalised cold
   outreach, simple English, one question, no invented
   facts/prices/links, return `Subject:` then body). Paste that

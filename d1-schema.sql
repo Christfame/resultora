@@ -180,7 +180,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS businesses_key_idx
 
 CREATE TABLE IF NOT EXISTS drafts (
   id TEXT PRIMARY KEY,
-  business_id TEXT NOT NULL UNIQUE REFERENCES businesses (id) ON DELETE CASCADE,
+  business_id TEXT NOT NULL REFERENCES businesses (id) ON DELETE CASCADE,
   created_by TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
   subject TEXT NOT NULL DEFAULT '',
   body TEXT NOT NULL DEFAULT '',
@@ -195,8 +195,15 @@ CREATE TABLE IF NOT EXISTS drafts (
   right_person INTEGER NOT NULL DEFAULT 0,
   approved_at TEXT,
   created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  -- One draft per member per business: every member can make,
+  -- approve and send their own message for any uncontacted
+  -- business. Older databases with business_id UNIQUE are
+  -- rebuilt by the Worker migration, preserving all rows.
+  UNIQUE (business_id, created_by)
 );
+CREATE UNIQUE INDEX IF NOT EXISTS drafts_business_creator_idx
+  ON drafts (business_id, created_by);
 
 -- Complete app additions. Additive only; the Worker creates these
 -- on first API call and adds the extra columns below with

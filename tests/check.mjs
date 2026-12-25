@@ -106,8 +106,8 @@ const allText = [app, index, workerSrc, wrangler, schema, readme].join("\n");
 check("no JWT-looking secrets", !/eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}/.test(allText));
 
 // --- fake D1 -------------------------------------------------
-function makeFakeD1() {
-  const db = new DatabaseSync(":memory:");
+function makeFakeD1(existingDb) {
+  const db = existingDb || new DatabaseSync(":memory:");
   db.exec("PRAGMA foreign_keys = ON");
   const wrap = (sql, params = []) => ({
     bind: (...values) => wrap(sql, values),
@@ -321,15 +321,31 @@ await call(`/api/team/${third.data.profile.id}/remove`, { method: "POST", cookie
 check("removed person session no longer works",
   (await call("/api/me", { cookie: third.cookie })).status === 401);
 
-// Max 9 people
-for (let i = 4; i <= 10; i++) {
-  await call("/api/signup", { method: "POST",
+// Unlimited members: well past 9 sign up, owner approves >9.
+// (person4 stays pending — later tests use them as pending.)
+const extraPeople = [];
+for (let i = 4; i <= 12; i++) {
+  const r = await call("/api/signup", { method: "POST",
     body: { name: "Person " + i, email: `person${i}@example.com`, password: "person-pass-123" } });
+  extraPeople.push(r);
 }
 const overflow = await call("/api/signup", { method: "POST",
   body: { name: "Overflow", email: "overflow@example.com", password: "overflow-pass-1" } });
-check("10th person rejected (max 9)", overflow.status === 403 &&
-  /9 people maximum/.test(overflow.data.error));
+check("unlimited members: 10th+ person can sign up (no cap)",
+  overflow.status === 201 && overflow.data.profile.status === "pending" &&
+  extraPeople.every((r) => r.status === 201));
+for (const r of [...extraPeople.slice(1), overflow]) {
+  await call(`/api/team/${r.data.profile.id}/approve`,
+    { method: "POST", cookie: owner.cookie });
+}
+const bigTeam = await call("/api/team", { cookie: owner.cookie });
+check("owner can approve more than 9 members",
+  bigTeam.data.team.filter((m) => m.status === "approved").length > 9 &&
+  bigTeam.data.team.length >= 12);
+check("UI/README: no member cap, member autonomy stated",
+  !/9 seats|9 people|maximum 9/.test(app + readme) &&
+  /no member limit/i.test(app) && /unlimited members/i.test(readme) &&
+  /does not approve members' messages/i.test(app + readme));
 
 // Logout kills session; login again works
 await call("/api/logout", { method: "POST", cookie: owner.cookie });
@@ -904,10 +920,11 @@ await call(`/api/drafts/${alphaDraftId}/approve`, { method: "POST",
 const memberView = await call("/api/businesses", { cookie: member.cookie });
 const alphaForMember = memberView.data.businesses
   .find((b) => b.name === "Alpha Eats");
-check("business team-visible, draft text private to creator",
-  !!alphaForMember && alphaForMember.draft.mine === false &&
-  alphaForMember.draft.body === "" &&
-  alphaForMember.draft.owner_name === "Owner One");
+check("business team-visible, member has no draft yet, owner's text private",
+  !!alphaForMember && alphaForMember.draft === null &&
+  alphaForMember.other_drafts.some((o) =>
+    o.owner_name === "Owner One") &&
+  !JSON.stringify(alphaForMember).includes(alpha.draft.body.slice(0, 40)));
 check("member cannot edit/approve owner's draft (404)",
   (await call(`/api/drafts/${alphaDraftId}`, { method: "PATCH",
     cookie: member.cookie, body: { body: "hacked" } })).status === 404 &&
@@ -999,6 +1016,31 @@ check("London fixture: personalized subject/body, variants, quality",
   !/^A quick question for/i.test(camden.draft.subject) &&
   /jollof|suya|tilapia|Camden/i.test(camden.draft.subject + " " + camden.draft.body) &&
   /table bookings|orders|guests/i.test(camden.draft.body));
+check("detail panel: about/have/missing/pitch/proof from proven signals",
+  !!camden.detail &&
+  camden.detail.about.niche === "Restaurants" &&
+  /11:00 to 22:00/.test(camden.detail.about.opening_hours) &&
+  camden.detail.have.some((x) => /jollof|tilapia|offer/i.test(x)) &&
+  camden.detail.have.some((x) => /Public email/.test(x)) &&
+  camden.detail.missing.some((x) => /not found on pages checked|not set up for phones/i.test(x)) &&
+  !!camden.detail.pitch.service &&
+  /may/.test(camden.detail.pitch.why) &&
+  !!camden.detail.pitch.first_question &&
+  /free one-page check/i.test(camden.detail.pitch.free_offer) &&
+  camden.detail.proof.label === camden.label &&
+  camden.detail.proof.score === camden.score &&
+  camden.detail.proof.score_reasons.length > 0);
+check("static: detail panel + Make my message + contacted state in UI",
+  app.includes("Full details &amp; pitch") &&
+  app.includes("What they HAVE (proven)") &&
+  app.includes("What they DON'T have (not found on pages checked)") &&
+  app.includes("Pitch this") &&
+  app.includes("Make my message") &&
+  app.includes("make-my-message") &&
+  app.includes("Another member already contacted") &&
+  app.includes("What they HAVE (proven):") &&
+  workerSrc.includes("/my-draft") &&
+  schema.includes("UNIQUE (business_id, created_by)"));
 console.log("EXAMPLE_DRAFT_SUBJECT: " + camden.draft.subject);
 console.log("EXAMPLE_DRAFT_BODY:\n" + camden.draft.body);
 
@@ -1773,6 +1815,93 @@ check("send-all results carry per-business reasons",
   sendAll.data.results.some((r) => r.skipped && /No public email/.test(r.reason)) &&
   sendAll.data.results.some((r) => r.ok && /Sent to/.test(r.reason)));
 
+
+// --- Member autonomy: make my message, approve-all, send-all ---
+// Owner researched it; member makes THEIR OWN draft and sends it
+// themselves. Owner never approves the member's message.
+const sharedBiz = makeFixture("Shared Table", "shared@bulk.example",
+  "draft", ownerId);
+const memberMake = await call(`/api/businesses/${sharedBiz.bizId}/my-draft`,
+  { method: "POST", cookie: tempLogin.cookie });
+const sharedForMember = (memberMake.data.businesses||[])
+  .find((b) => b.id === sharedBiz.bizId);
+check("member make-my-message on owner-researched business",
+  memberMake.status === 200 && !!sharedForMember.draft &&
+  sharedForMember.draft.mine === true &&
+  sharedForMember.draft.id !== sharedBiz.draftId &&
+  sharedForMember.draft.body.includes("Shared Table") &&
+  sharedForMember.other_drafts.some((o) => o.owner_name === "Owner One"));
+check("own drafts isolated: owner still sees only own draft text",
+  DB._raw.prepare(
+    "SELECT COUNT(*) AS n FROM drafts WHERE business_id = ?")
+    .get(sharedBiz.bizId).n === 2 &&
+  DB._raw.prepare("SELECT status FROM drafts WHERE id = ?")
+    .get(sharedBiz.draftId).status === "draft");
+const memberMakeAgain = await call(
+  `/api/businesses/${sharedBiz.bizId}/my-draft`,
+  { method: "POST", cookie: tempLogin.cookie });
+check("make-my-message again returns existing own draft, no duplicate",
+  memberMakeAgain.status === 200 &&
+  DB._raw.prepare(
+    "SELECT COUNT(*) AS n FROM drafts WHERE business_id = ? AND created_by = ?")
+    .get(sharedBiz.bizId, memberRow.id).n === 1);
+// Member connects own Gmail (existing shell row) and sends themselves.
+google.email = "member.work@gmail.com";
+google.refresh = "refresh-secret-member";
+const memberGmailConnect = await connectState(tempLogin.cookie);
+await rawCall(
+  `/api/gmail/callback?code=auth-code&state=${memberGmailConnect.state}`,
+  { cookie: tempLogin.cookie });
+const memberGmails = await call("/api/gmail-accounts",
+  { cookie: tempLogin.cookie });
+const memberGmail = memberGmails.data.gmail_accounts
+  .find((g) => g.email === "member.work@gmail.com");
+check("member connects own Gmail for own sending",
+  !!memberGmail && memberGmail.status === "connected");
+await call(`/api/gmail-accounts/${memberGmail.id}`,
+  { method: "PATCH", cookie: tempLogin.cookie,
+    body: { daily_limit: 100, warmup_enabled: false } });
+const memberApproveAll = await call("/api/drafts/approve-all",
+  { method: "POST", cookie: tempLogin.cookie });
+check("member approve-all approves own drafts without owner",
+  memberApproveAll.status === 200 && memberApproveAll.data.approved >= 2 &&
+  DB._raw.prepare("SELECT status FROM drafts WHERE id = ?")
+    .get(sharedForMember.draft.id).status === "approved" &&
+  DB._raw.prepare("SELECT status FROM drafts WHERE id = ?")
+    .get(sharedBiz.draftId).status === "draft");
+const sentBeforeMemberSendAll = google.sent.length;
+const memberSendAll = await call("/api/drafts/send-all",
+  { method: "POST", cookie: tempLogin.cookie,
+    body: { gmail_account_id: memberGmail.id } });
+const memberSentRaw = google.sent.slice(sentBeforeMemberSendAll)
+  .map((m) => Buffer.from(m.raw, "base64url").toString("utf8"));
+check("member send-all sends own approved from own Gmail",
+  memberSendAll.status === 200 && memberSendAll.data.sent >= 2 &&
+  memberSentRaw.some((raw) =>
+    raw.includes("From: member.work@gmail.com") &&
+    raw.includes("To: shared@bulk.example")) &&
+  DB._raw.prepare("SELECT status FROM businesses WHERE id = ?")
+    .get(sharedBiz.bizId).status === "contacted");
+// Already contacted: a third approved member is blocked.
+const person5Login = await call("/api/login", { method: "POST",
+  body: { email: "person5@example.com", password: "person-pass-123" } });
+const blockedMake = await call(`/api/businesses/${sharedBiz.bizId}/my-draft`,
+  { method: "POST", cookie: person5Login.cookie });
+check("already-contacted business blocked for other members",
+  blockedMake.status === 409 &&
+  /already contacted/i.test(blockedMake.data.error));
+const sharedForPerson5 = (await call("/api/businesses",
+  { cookie: person5Login.cookie })).data.businesses
+  .find((b) => b.id === sharedBiz.bizId);
+check("contacted state shown with sender name, no draft offered",
+  sharedForPerson5.contacted === true &&
+  sharedForPerson5.contacted_by_name === "Member Renamed" &&
+  sharedForPerson5.draft === null);
+// Pending member cannot make a message.
+check("pending member cannot make-my-message",
+  (await call(`/api/businesses/${sharedBiz.bizId}/my-draft`,
+    { method: "POST", cookie: pendingLogin.cookie })).status === 403);
+
 // Scheduled handler runs without sending anything.
 const sentCountBeforeCron = google.sent.length;
 let cronPromise = null;
@@ -1783,6 +1912,97 @@ check("scheduled job prepares/checks but never sends",
 check("health reports complete app",
   (await call("/api/health")).data.step === "complete");
 
+
+
+// --- Migration: old drafts.business_id UNIQUE -> per-member ---
+{
+  const migDb = makeFakeD1();
+  const migEnv = { ...env, DB: migDb };
+  await worker.fetch(new Request(base + "/api/me"), migEnv);
+  const raw = migDb._raw;
+  const now = new Date().toISOString();
+  raw.prepare(
+    `INSERT INTO users (id, name, email, password_hash, password_salt,
+       password_iterations, role, status, created_at, updated_at)
+     VALUES ('mig-owner','Mig Owner','mig@example.com','h','s',100000,
+             'owner','approved',?,?)`).run(now, now);
+  raw.prepare(
+    `INSERT INTO users (id, name, email, password_hash, password_salt,
+       password_iterations, role, status, created_at, updated_at)
+     VALUES ('mig-member','Mig Member','mig2@example.com','h','s',100000,
+             'member','approved',?,?)`).run(now, now);
+  raw.prepare(
+    `INSERT INTO businesses (id, created_by, business_key, niche, name,
+       city, email, checked_at, created_at, updated_at)
+     VALUES ('mig-biz','mig-owner','mig:1','Restaurants','Mig Eats',
+             'London','mig@eats.example',?,?,?)`).run(now, now, now);
+  raw.prepare(
+    `INSERT INTO gmail_accounts (id, owner_id, email, status,
+       created_at, updated_at)
+     VALUES ('mig-gmail','mig-owner','mig@gmail.com','connected',?,?)`)
+    .run(now, now);
+  // Rebuild drafts into the OLD one-draft-per-business shape.
+  raw.exec(`
+    CREATE TABLE drafts_old_shape (
+      id TEXT PRIMARY KEY,
+      business_id TEXT NOT NULL UNIQUE REFERENCES businesses (id) ON DELETE CASCADE,
+      created_by TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+      subject TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'draft'
+        CHECK (status IN ('draft','approved','rejected')),
+      variants_json TEXT NOT NULL DEFAULT '[]',
+      angle TEXT NOT NULL DEFAULT '',
+      quality_score INTEGER NOT NULL DEFAULT 0,
+      quality_notes TEXT NOT NULL DEFAULT '',
+      still_open INTEGER NOT NULL DEFAULT 0,
+      independent INTEGER NOT NULL DEFAULT 0,
+      right_person INTEGER NOT NULL DEFAULT 0,
+      approved_at TEXT, created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      idea_id TEXT NOT NULL DEFAULT '',
+      idea_test INTEGER NOT NULL DEFAULT 0);
+    INSERT INTO drafts_old_shape
+      (id, business_id, created_by, subject, body, status,
+       created_at, updated_at)
+      VALUES ('mig-draft','mig-biz','mig-owner','Keep me',
+              'Hello Mig Eats team, keep this draft. One question?',
+              'approved','${now}','${now}');
+    DROP TABLE drafts;
+    ALTER TABLE drafts_old_shape RENAME TO drafts;
+  `);
+  raw.prepare(
+    `INSERT INTO sent_emails (id, business_id, draft_id, sender_id,
+       gmail_account_id, kind, recipient, subject, body, status,
+       created_at, updated_at)
+     VALUES ('mig-sent','mig-biz','mig-draft','mig-owner','mig-gmail',
+             'first','mig@eats.example','Keep me','body','sent',?,?)`)
+    .run(now, now);
+  // Fresh wrapper = schemaReady cache miss = migration runs.
+  const migDb2 = makeFakeD1(raw);
+  const migHealth = await worker.fetch(
+    new Request(base + "/api/me"), { ...env, DB: migDb2 });
+  const migDraft = raw.prepare(
+    "SELECT * FROM drafts WHERE id = 'mig-draft'").get();
+  const migSent = raw.prepare(
+    "SELECT * FROM sent_emails WHERE id = 'mig-sent'").get();
+  let secondDraftOk = true;
+  try {
+    raw.prepare(
+      `INSERT INTO drafts (id, business_id, created_by, subject, body,
+         status, created_at, updated_at)
+       VALUES ('mig-draft-2','mig-biz','mig-member','Mine',
+               'Hello Mig Eats team, my own draft. One question?',
+               'draft',?,?)`).run(now, now);
+  } catch { secondDraftOk = false; }
+  check("migration preserves drafts + sent links, allows per-member draft",
+    migHealth.status === 401 && !!migDraft &&
+    migDraft.subject === "Keep me" && migDraft.status === "approved" &&
+    migSent.draft_id === "mig-draft" && secondDraftOk &&
+    !/business_id\\s+TEXT[^,]*UNIQUE/i.test(
+      raw.prepare(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='drafts'")
+        .get().sql));
+}
 
 console.log(failures === 0 ? "\nAll checks passed." : "\n" + failures + " check(s) FAILED.");
 process.exit(failures === 0 ? 0 : 1);

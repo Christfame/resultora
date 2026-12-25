@@ -13,8 +13,11 @@
 // request — never only on screen:
 // - First account = owner + approved. Later sign-ups are
 //   pending and can read only their own profile.
-// - Maximum 9 people. Only the owner approves/rejects/removes
-//   people and changes Real sending / Pause everyone.
+// - Unlimited members. Only the owner approves/rejects/removes
+//   people and changes Real sending / Pause everyone. Every
+//   approved member researches, approves and sends their OWN
+//   messages themselves — the owner never approves a member's
+//   message.
 // - The owner cannot be removed or demoted; nobody can promote
 //   themselves (role/status are never taken from the client).
 // - Each member's Gmail list is strictly their own rows, max
@@ -47,7 +50,6 @@ const SECURITY_HEADERS = {
   "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
 };
 
-const MAX_PEOPLE = 9;
 const MAX_GMAILS = 10;
 const PBKDF2_ITERATIONS = 100000; // Cloudflare WebCrypto maximum
 const SESSION_DAYS = 30;
@@ -319,7 +321,7 @@ const SCHEMA_STATEMENTS = [
      ON businesses (lower(business_key))`,
   `CREATE TABLE IF NOT EXISTS drafts (
      id TEXT PRIMARY KEY,
-     business_id TEXT NOT NULL UNIQUE REFERENCES businesses (id) ON DELETE CASCADE,
+     business_id TEXT NOT NULL REFERENCES businesses (id) ON DELETE CASCADE,
      created_by TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
      subject TEXT NOT NULL DEFAULT '',
      body TEXT NOT NULL DEFAULT '',
@@ -334,8 +336,11 @@ const SCHEMA_STATEMENTS = [
      right_person INTEGER NOT NULL DEFAULT 0,
      approved_at TEXT,
      created_at TEXT NOT NULL,
-     updated_at TEXT NOT NULL
+     updated_at TEXT NOT NULL,
+     UNIQUE (business_id, created_by)
    )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS drafts_business_creator_idx
+     ON drafts (business_id, created_by)`,
 
   `CREATE TABLE IF NOT EXISTS sent_emails (
      id TEXT PRIMARY KEY,
@@ -513,6 +518,80 @@ const MIGRATION_STATEMENTS = [
   "ALTER TABLE research_runs ADD COLUMN source_notes TEXT NOT NULL DEFAULT '[]'",
 ];
 
+// Per-member drafts migration. Older live databases have
+// drafts.business_id UNIQUE (one draft per business for the whole
+// team), which stopped a member sending to a business another
+// member researched. Rebuild the table with
+// UNIQUE (business_id, created_by), preserving every draft row.
+// sent_emails.draft_id links are backed up first and restored
+// after the rename, because DROP TABLE with foreign keys on can
+// null them (ON DELETE SET NULL). One batch = one transaction on
+// D1, so a failure leaves the old table untouched.
+const DRAFT_COLUMNS =
+  "id, business_id, created_by, subject, body, status, " +
+  "variants_json, angle, quality_score, quality_notes, " +
+  "still_open, independent, right_person, approved_at, " +
+  "created_at, updated_at, idea_id, idea_test";
+async function migrateDraftsPerMember(db) {
+  const row = await db.prepare(
+    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'drafts'"
+  ).first();
+  if (!row || !/business_id\s+TEXT[^,]*\bUNIQUE\b/i.test(row.sql || "")) {
+    // Already per-member; make sure the unique index exists.
+    try {
+      await db.prepare(
+        `CREATE UNIQUE INDEX IF NOT EXISTS drafts_business_creator_idx
+           ON drafts (business_id, created_by)`).run();
+    } catch { /* index already there */ }
+    return;
+  }
+  await db.batch([
+    db.prepare("DROP TABLE IF EXISTS drafts_new_per_member"),
+    db.prepare(
+      `CREATE TABLE drafts_new_per_member (
+         id TEXT PRIMARY KEY,
+         business_id TEXT NOT NULL REFERENCES businesses (id) ON DELETE CASCADE,
+         created_by TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+         subject TEXT NOT NULL DEFAULT '',
+         body TEXT NOT NULL DEFAULT '',
+         status TEXT NOT NULL DEFAULT 'draft'
+           CHECK (status IN ('draft','approved','rejected')),
+         variants_json TEXT NOT NULL DEFAULT '[]',
+         angle TEXT NOT NULL DEFAULT '',
+         quality_score INTEGER NOT NULL DEFAULT 0,
+         quality_notes TEXT NOT NULL DEFAULT '',
+         still_open INTEGER NOT NULL DEFAULT 0,
+         independent INTEGER NOT NULL DEFAULT 0,
+         right_person INTEGER NOT NULL DEFAULT 0,
+         approved_at TEXT,
+         created_at TEXT NOT NULL,
+         updated_at TEXT NOT NULL,
+         idea_id TEXT NOT NULL DEFAULT '',
+         idea_test INTEGER NOT NULL DEFAULT 0,
+         UNIQUE (business_id, created_by)
+       )`),
+    db.prepare(
+      `INSERT INTO drafts_new_per_member (${DRAFT_COLUMNS})
+         SELECT ${DRAFT_COLUMNS} FROM drafts`),
+    db.prepare("DROP TABLE IF EXISTS drafts_sent_link_backup"),
+    db.prepare(
+      `CREATE TABLE drafts_sent_link_backup AS
+         SELECT id AS sent_id, draft_id FROM sent_emails
+          WHERE draft_id IS NOT NULL`),
+    db.prepare("DROP TABLE drafts"),
+    db.prepare("ALTER TABLE drafts_new_per_member RENAME TO drafts"),
+    db.prepare(
+      `UPDATE sent_emails
+          SET draft_id = (SELECT draft_id FROM drafts_sent_link_backup
+                           WHERE sent_id = sent_emails.id)
+        WHERE id IN (SELECT sent_id FROM drafts_sent_link_backup)`),
+    db.prepare("DROP TABLE drafts_sent_link_backup"),
+    db.prepare(
+      `CREATE UNIQUE INDEX IF NOT EXISTS drafts_business_creator_idx
+         ON drafts (business_id, created_by)`),
+  ]);
+}
+
 // Create tables on first API use so deploy is one step.
 const schemaReady = new WeakMap();
 function ensureSchema(db) {
@@ -523,6 +602,7 @@ function ensureSchema(db) {
       for (const sql of MIGRATION_STATEMENTS) {
         try { await db.prepare(sql).run(); } catch { /* already applied */ }
       }
+      await migrateDraftsPerMember(db);
       await db.prepare(
         `INSERT OR IGNORE INTO team_settings
            (id, real_sending, paused, business_name, business_address, created_at, updated_at)
@@ -863,9 +943,6 @@ async function handleSignup(db, request) {
   }
 
   const countRow = await db.prepare("SELECT COUNT(*) AS n FROM users").first();
-  if (countRow.n >= MAX_PEOPLE) {
-    return fail(403, "The Resultora team is full: 9 people maximum. Please ask the owner.");
-  }
   const existing = await db.prepare(
     "SELECT id FROM users WHERE lower(email) = ?").bind(email).first();
   if (existing) {
@@ -877,32 +954,26 @@ async function handleSignup(db, request) {
   const id = crypto.randomUUID();
   const now = nowIso();
 
-  // Role/status are decided by the server in the same statement:
-  // the very first account becomes owner+approved, everyone else
-  // member+pending. The 9-person cap and one-owner index back this up.
+  // Role/status are decided by the server: the very first account
+  // becomes owner+approved, everyone else member+pending. There
+  // is NO member cap — as many people can join as the owner
+  // approves. The one-owner index backs up the owner seat.
   const insert = (role, status) => db.prepare(
     `INSERT INTO users
        (id, name, email, password_hash, password_salt, password_iterations,
         role, status, created_at, updated_at)
-     SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-     WHERE (SELECT COUNT(*) FROM users) < ?`
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).bind(id, name, email, bytesToBase64(hash), bytesToBase64(salt),
-         PBKDF2_ITERATIONS, role, status, now, now, MAX_PEOPLE).run();
+         PBKDF2_ITERATIONS, role, status, now, now).run();
 
   try {
     const first = countRow.n === 0;
-    const result = await insert(first ? "owner" : "member", first ? "approved" : "pending");
-    if (!result.meta || result.meta.changes === 0) {
-      return fail(403, "The Resultora team is full: 9 people maximum. Please ask the owner.");
-    }
+    await insert(first ? "owner" : "member", first ? "approved" : "pending");
   } catch (err) {
     // Lost a race for the owner seat: retry once as a pending member.
     if (/unique|constraint/i.test(String(err && err.message)) && countRow.n === 0) {
       try {
-        const retry = await insert("member", "pending");
-        if (!retry.meta || retry.meta.changes === 0) {
-          return fail(403, "The Resultora team is full: 9 people maximum. Please ask the owner.");
-        }
+        await insert("member", "pending");
       } catch {
         return fail(409, "An account with this email already exists. Please log in instead.");
       }
@@ -3545,6 +3616,138 @@ function publicRun(row) {
   };
 }
 
+
+// Full details & pitch panel data, built ONLY from stored proven
+// signals/checks. "Missing" always means not found on the pages
+// checked — never a claim it exists nowhere. Pitch uses the
+// proven problem's idea + niche knowledge; General pitches only
+// a question, claiming nothing.
+function businessDetail(row, signals, checks, reasons) {
+  const idea = ideaById(row.problem_id);
+  const knowledge = knowledgeFor({
+    nicheLabel: row.niche, signals });
+  const year = new Date().getFullYear();
+  const have = [], missing = [];
+  const websiteListed = !!row.website;
+  const websiteOpens = !!signals.website_opens;
+  if (websiteListed && websiteOpens) have.push("Website listed and opens: " + row.website);
+  else if (websiteListed) missing.push("Listed website did not open when checked: " + row.website);
+  else missing.push("No website found in the open data checked");
+  if (row.email) have.push("Public email found: " + row.email +
+    (row.email_source ? " (" + row.email_source + ")" : ""));
+  else missing.push("Public email not found on pages checked — never guess one");
+  if (signals.phone_present || row.phone) {
+    have.push("Phone shown: " + (signals.phone || row.phone) +
+      (signals.phone_source ? " (" + signals.phone_source + ")" : ""));
+  } else missing.push("Phone not found on pages checked or listing");
+  if (signals.offerings && signals.offerings.length) {
+    have.push("What they offer (from their pages): " +
+      signals.offerings.slice(0, 6).join(", "));
+  }
+  if (signals.opening_hours) {
+    have.push("Opening hours found: " + signals.opening_hours +
+      (signals.opening_hours_source
+        ? " (" + signals.opening_hours_source + ")" : ""));
+  } else missing.push("Opening hours not found on pages checked");
+  if (websiteOpens) {
+    if (signals.phone_friendly === true) have.push("Homepage is set up for phones (mobile viewport found)");
+    else if (signals.phone_friendly === false) missing.push("Homepage not set up for phones (no mobile viewport) — text stays tiny on mobile");
+    if (signals.booking_present) have.push("Booking/order path found on pages checked");
+    else missing.push("Booking/order path not found on pages checked");
+    if (signals.contact_form_present) have.push("Contact form found on pages checked");
+    else missing.push("Contact form not found on pages checked");
+    if (signals.social_present && signals.social_present.length) {
+      have.push("Social links found: " + signals.social_present.join(", "));
+    } else missing.push("Social media links not found on pages checked");
+    if (signals.copyright_year) {
+      if (signals.copyright_year <= year - 3) {
+        missing.push("Newest copyright year found is " +
+          signals.copyright_year + " — site may look outdated");
+      } else {
+        have.push("Copyright year found: " + signals.copyright_year);
+      }
+    }
+    if (signals.tech) {
+      const tech = signals.tech;
+      if (tech.https) have.push("Website uses HTTPS");
+      else missing.push("Website checked without HTTPS");
+      if (tech.platform_hints && tech.platform_hints.length) {
+        have.push("Website platform hint: " + tech.platform_hints.join(", "));
+      }
+      if (tech.analytics && tech.analytics.length) {
+        have.push("Analytics found: " + tech.analytics.join(", "));
+      } else missing.push("Analytics not found on pages checked");
+      if (tech.schema_local_business) have.push("Local-business schema markup found");
+      else missing.push("Local-business schema markup not found on pages checked");
+      if (tech.page_weight_kb) {
+        have.push("Homepage weight measured: about " + tech.page_weight_kb +
+          " KB" + (tech.response_ms
+            ? ", answered in " + tech.response_ms + " ms" : ""));
+      }
+    }
+  }
+  if (signals.register && signals.register.rating) {
+    have.push("Food hygiene rating " + signals.register.rating + "/5" +
+      (signals.register.rating_date
+        ? " (rated " + signals.register.rating_date + ")" : "") +
+      " — Food Standards Agency register");
+  }
+  if (signals.email_mx && signals.email_mx.checked) {
+    if (signals.email_mx.has_mx) {
+      have.push("Email domain accepts mail (MX record found for " +
+        signals.email_mx.domain + ")");
+    } else {
+      missing.push("No MX record found for email domain " +
+        signals.email_mx.domain + " — mail to it may bounce");
+    }
+  }
+  const isGeneral = row.label !== "True detail" || row.problem_id === "general";
+  return {
+    about: {
+      niche: row.niche,
+      city: row.city, country: row.country, address: row.address,
+      website: row.website, email: row.email, phone: row.phone,
+      source: row.sources || row.source,
+      checked_at: row.checked_at,
+      opening_hours: signals.opening_hours || "",
+      website_title: row.website_title || signals.title || "",
+      website_description: row.website_description ||
+        signals.description || "",
+      offerings: signals.offerings || [],
+      pages_checked: signals.pages_checked || checks.pagesChecked || [],
+      confidence: row.confidence,
+      check_first: !!row.check_first,
+      check_first_reason: row.check_first_reason || "",
+    },
+    have,
+    missing,
+    pitch: {
+      service: idea.service,
+      idea_title: idea.title,
+      why: isGeneral
+        ? "Nothing strong was proven, so do not claim a problem. " +
+          "Ask one honest question. In this niche, money comes from " +
+          knowledge.money + "; enquiries may leak because " +
+          knowledge.leak + "."
+        : "Proven problem: " + idea.title + ". " + idea.cost +
+          " In this niche, money comes from " + knowledge.money +
+          ", so fixing this may help them earn more.",
+      first_question: idea.question,
+      free_offer: "Offer " + knowledge.offer + ".",
+      owner_cares: knowledge.cares,
+    },
+    proof: {
+      label: row.label,
+      problem_title: row.problem_title,
+      problem_proof: row.problem_proof,
+      proof_page: row.proof_page,
+      checked_at: row.checked_at,
+      score: row.score,
+      score_reasons: reasons,
+    },
+  };
+}
+
 function publicBusiness(row, user) {
   let reasons = [], checks = {}, variants = [];
   try { reasons = JSON.parse(row.score_reasons || "[]"); } catch {}
@@ -3563,6 +3766,9 @@ function publicBusiness(row, user) {
     phoneFound: "", openingHours: "",
   });
   const mine = row.draft_id && row.draft_created_by === user.id;
+  let otherDrafts = [];
+  try { otherDrafts = JSON.parse(row.other_drafts_json || "[]"); } catch {}
+  const contacted = row.status === "contacted" || !!row.contacted_by_name;
   return {
     id: row.id, niche: row.niche, name: row.name, city: row.city,
     country: row.country, address: row.address, phone: row.phone,
@@ -3585,25 +3791,35 @@ function publicBusiness(row, user) {
     website_description: row.website_description,
     status: row.status, created_at: row.created_at,
     creator_name: row.creator_name || "",
-    // Drafts belong to their creator: only the creator sees the
-    // text. Everyone else sees who holds it and its status.
-    draft: row.draft_id ? {
+    detail: businessDetail(row, signals, checks, reasons),
+    // Team-wide protection: once ANY member sends, nobody else
+    // can email this business.
+    contacted,
+    contacted_by_name: row.contacted_by_name || "",
+    contacted_at: row.contacted_at || "",
+    // Other members' drafts: names/status only, never their text.
+    // Their draft does NOT block you making and sending your own.
+    other_drafts: otherDrafts,
+    // Drafts belong to their creator: this is MY draft only.
+    // Every member can make, approve and send their own message
+    // for any uncontacted business.
+    draft: mine ? {
       id: row.draft_id, status: row.draft_status,
       owner_name: row.draft_owner_name || "",
-      mine: !!mine,
-      subject: mine ? row.draft_subject : "",
-      body: mine ? row.draft_body : "",
-      still_open: mine ? !!row.draft_still_open : false,
-      independent: mine ? !!row.draft_independent : false,
-      right_person: mine ? !!row.draft_right_person : false,
+      mine: true,
+      subject: row.draft_subject,
+      body: row.draft_body,
+      still_open: !!row.draft_still_open,
+      independent: !!row.draft_independent,
+      right_person: !!row.draft_right_person,
       approved_at: row.draft_approved_at,
       idea_id: row.draft_idea_id || row.problem_id,
       idea_test: !!row.draft_idea_test,
-      variants: mine ? variants : [],
-      angle: mine ? (row.draft_angle || "") : "",
-      angle_label: mine ? (ANGLE_LABELS[row.draft_angle] || "") : "",
-      quality_score: mine ? (row.draft_quality_score || 0) : 0,
-      quality_notes: mine ? (row.draft_quality_notes || "") : "",
+      variants,
+      angle: row.draft_angle || "",
+      angle_label: ANGLE_LABELS[row.draft_angle] || "",
+      quality_score: row.draft_quality_score || 0,
+      quality_notes: row.draft_quality_notes || "",
     } : null,
   };
 }
@@ -3622,14 +3838,28 @@ async function listBusinesses(db, user) {
             d.angle AS draft_angle,
             d.quality_score AS draft_quality_score,
             d.quality_notes AS draft_quality_notes,
-            du.name AS draft_owner_name
+            du.name AS draft_owner_name,
+            (SELECT json_group_array(json_object(
+                      'owner_name', ou.name, 'status', od.status))
+               FROM drafts od JOIN users ou ON ou.id = od.created_by
+              WHERE od.business_id = b.id AND od.created_by <> ?
+            ) AS other_drafts_json,
+            (SELECT su.name FROM sent_emails se
+               JOIN users su ON su.id = se.sender_id
+              WHERE se.business_id = b.id AND se.kind = 'first'
+                AND se.status <> 'failed'
+              ORDER BY se.created_at ASC LIMIT 1) AS contacted_by_name,
+            (SELECT se.sent_at FROM sent_emails se
+              WHERE se.business_id = b.id AND se.kind = 'first'
+                AND se.status = 'sent'
+              ORDER BY se.created_at ASC LIMIT 1) AS contacted_at
      FROM businesses b
      LEFT JOIN users u ON u.id = b.created_by
-     LEFT JOIN drafts d ON d.business_id = b.id
+     LEFT JOIN drafts d ON d.business_id = b.id AND d.created_by = ?
      LEFT JOIN users du ON du.id = d.created_by
      ORDER BY b.score DESC, b.created_at DESC
      LIMIT 300`
-  ).all();
+  ).bind(user.id, user.id).all();
   const runs = await db.prepare(
     "SELECT * FROM research_runs ORDER BY created_at DESC LIMIT 5").all();
   return {
@@ -3849,6 +4079,89 @@ async function handleDraftRegenerate(db, env, user, request, id) {
   return json({ ok: true,
     message: "New draft versions are ready. Pick the one you like, then approve it. Nothing has been sent.",
     draft: updated ? updated.draft : null, ...listing });
+}
+
+
+// POST /api/businesses/:id/my-draft
+// Every approved member can make THEIR OWN message for any
+// uncontacted business, even one another member researched.
+// Crafted by Draft Engine v2 from stored research/signals.
+// Blocked only by: already contacted by anyone, stop list, or
+// the member already having a draft (returns that draft).
+async function handleMakeMyDraft(db, env, user, businessId) {
+  const business = await db.prepare(
+    "SELECT * FROM businesses WHERE id = ?").bind(businessId).first();
+  if (!business) return fail(404, "That business was not found.");
+  const existing = await db.prepare(
+    "SELECT id FROM drafts WHERE business_id = ? AND created_by = ?")
+    .bind(businessId, user.id).first();
+  if (existing) {
+    const listing = await listBusinesses(db, user);
+    return json({ ok: true,
+      message: "You already have your own draft for this business. Edit, approve and send it yourself when ready.",
+      ...listing });
+  }
+  const sent = await db.prepare(
+    `SELECT su.name AS sender_name FROM sent_emails se
+       JOIN users su ON su.id = se.sender_id
+      WHERE se.business_id = ? AND se.kind = 'first'
+        AND se.status <> 'failed'
+      ORDER BY se.created_at ASC LIMIT 1`).bind(businessId).first();
+  if (sent || business.status === "contacted") {
+    return fail(409,
+      "Another member already contacted this business" +
+      (sent && sent.sender_name ? " (" + sent.sender_name + ")" : "") +
+      ", so nobody can email it again.");
+  }
+  if (await stopRowFor(db, business)) {
+    return fail(403,
+      "This business is on the do-not-contact list, so it cannot be emailed by anyone on the team.");
+  }
+  const settings = await getSettings(db);
+  const lessonRows = await db.prepare(
+    "SELECT lesson FROM ai_lessons WHERE active = 1 ORDER BY created_at ASC").all();
+  let checks = {};
+  try { checks = JSON.parse(business.checks || "{}"); } catch {}
+  const draftInput = {
+    name: business.name, city: business.city,
+    nicheLabel: business.niche, label: business.label,
+    problemId: business.problem_id,
+    problemProof: business.problem_proof,
+    businessKey: business.business_key,
+    websiteTitle: business.website_title,
+    websiteDescription: business.website_description,
+    copyrightYear: checks.copyrightYear || null,
+    address: business.address, phone: business.phone,
+    website: business.website,
+    signals: parseSignals(business.research_signals || "{}", {
+      name: business.name, city: business.city,
+      address: business.address, phone: business.phone,
+      website: business.website,
+    }),
+  };
+  const draft = await composeDraft(env, draftInput, user, settings,
+    lessonRows.results.map((r) => r.lesson));
+  const now = nowIso();
+  try {
+    await db.prepare(
+      `INSERT INTO drafts (id, business_id, created_by, subject, body,
+         status, idea_id, idea_test, variants_json, angle,
+         quality_score, quality_notes, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'draft', ?, 0, ?, ?, ?, ?, ?, ?)`
+    ).bind(crypto.randomUUID(), businessId, user.id, draft.subject,
+           draft.body, business.problem_id,
+           JSON.stringify(draft.variants || []), draft.angle || "",
+           draft.quality_score || 0, draft.quality_notes || "",
+           now, now).run();
+  } catch (err) {
+    if (!/unique|constraint/i.test(String(err && err.message))) throw err;
+    // Raced with themselves: their draft now exists.
+  }
+  const listing = await listBusinesses(db, user);
+  const mine = listing.businesses.find((b) => b.id === businessId);
+  return json({ ok: true,
+    message: "Your own draft is ready. Read it, tick the three checks, then Approve & send from your Gmail. The owner does not need to approve your message.",
+    draft: mine ? mine.draft : null, ...listing });
 }
 
 async function handleDraftReject(db, user, id) {
@@ -5425,6 +5738,7 @@ async function handleApi(request, env, url) {
      "/api/test-ai", "/api/feedback", "/api/lessons",
      "/api/me/password", "/api/me/sessions", "/api/me/logout-everywhere"]
       .includes(path) ||
+    /^\/api\/businesses\/[^/]+\/my-draft$/.test(path) ||
     /^\/api\/drafts\/(approve-all|send-all)$/.test(path) ||
     /^\/api\/drafts\/[^/]+(\/(approve|reject|send|regenerate|paste|approve-and-send))?$/.test(path) ||
     /^\/api\/follow-ups\/[^/]+\/(approve|reject|send)$/.test(path) ||
@@ -5475,6 +5789,7 @@ async function handleApi(request, env, url) {
     "/api/replies/check", "/api/free-check", "/api/test-ai",
     "/api/feedback", "/api/lessons"];
   if (approvedPaths.includes(path) ||
+      /^\/api\/businesses\/[^/]+\/my-draft$/.test(path) ||
       /^\/api\/drafts\/(approve-all|send-all)$/.test(path) ||
       /^\/api\/(drafts|follow-ups|replies|ideas|feedback|lessons)\/[^/]+(\/(approve|reject|send|regenerate|paste|approve-and-send|done|undo|restore))?$/.test(path)) {
     if (!isApproved(user)) return fail(403, "The owner must approve you first.");
@@ -5585,6 +5900,11 @@ async function handleApi(request, env, url) {
     }
     if (path === "/api/businesses" && method === "GET") {
       return json({ ok: true, ...(await listBusinesses(db, user)) });
+    }
+    const myDraftAction = path.match(/^\/api\/businesses\/([^/]+)\/my-draft$/);
+    if (myDraftAction && method === "POST") {
+      return handleMakeMyDraft(db, env, user,
+        decodeURIComponent(myDraftAction[1]));
     }
     if (path === "/api/research/run" && method === "POST") {
       return handleResearchRun(db, env, user, request);

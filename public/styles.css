@@ -365,3 +365,12 @@ fieldset legend { font-weight: 700; padding: 0 6px; }
 }
 .draft-step.done { color: var(--green); border-color: var(--green-dark); }
 button:disabled { opacity: .45; cursor: not-allowed; }
+
+/* Full details & pitch panel */
+.detail-panel {
+  border: 1px solid var(--border); border-radius: 12px;
+  padding: 12px 16px; margin: 14px 0;
+}
+.detail-panel summary { cursor: pointer; padding: 4px 0; }
+.detail-panel h4 { margin: 14px 0 6px; }
+.detail-panel ul { margin: 6px 0 10px; padding-left: 20px; }
