@@ -1,0 +1,12 @@
+# Secrets — never commit these
+.env
+.env.*
+.dev.vars
+*.pem
+*.key
+
+# Cloudflare / Node local state
+.wrangler/
+node_modules/
+dist/
+.DS_Store
