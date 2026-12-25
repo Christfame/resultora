@@ -1,6 +1,6 @@
-# Resultora — Cloudflare Workers hosting
-# Deploy:  npx wrangler deploy
-# (Or connect this private GitHub repo in the Cloudflare
+# Resultora — Cloudflare Workers hosting + D1 database (free plan).
+# No Supabase. Deploy:  npx wrangler deploy
+# (Or connect this public GitHub repo in the Cloudflare
 # dashboard: Workers & Pages -> Create -> Import a repository.)
 
 name = "resultora"
@@ -9,13 +9,23 @@ compatibility_date = "2024-11-01"
 workers_dev = true
 
 # Static app files live in public/. Only those files are served
-# to browsers — supabase-setup.sql, README.md and this file are
+# to browsers — d1-schema.sql, README.md and this file are
 # NOT public.
 [assets]
 directory = "./public"
 binding = "ASSETS"
 not_found_handling = "single-page-application"
 run_worker_first = true
+
+# Resultora's own free D1 database. Create it once with:
+#   npx wrangler d1 create resultora
+# then paste the database_id it prints below (it is an ID,
+# not a secret). The Worker creates the tables itself on the
+# first API call; d1-schema.sql is the readable copy.
+[[d1_databases]]
+binding = "DB"
+database_name = "resultora"
+database_id = "4f3e5fed-6895-49fa-b3ad-aba0b50a4dbc"
 
 # Later steps will add server-only secrets here with:
 #   npx wrangler secret put <NAME>

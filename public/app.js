@@ -4,29 +4,34 @@
 // owner switches. Research, Gmail sign-in and sending come in
 // later steps. Nothing here can email a real business.
 //
-// All safety rules are enforced in the database (see
-// ../supabase-setup.sql). This file only shows what the
-// database allows this person to see.
+// The app talks only to its own Worker API (/api/*, same origin),
+// backed by Cloudflare D1. All safety rules are enforced on the
+// server; this file only shows what the server allows.
 // ============================================================
 (function () {
   "use strict";
 
-  var CONFIG = window.RESULTORA_CONFIG || {};
-  var SUPABASE_URL = String(CONFIG.SUPABASE_URL || "").trim();
-  var SUPABASE_ANON_KEY = String(CONFIG.SUPABASE_ANON_KEY || "").trim();
-  var configured =
-    /^https:\/\/.+\.supabase\.co$/.test(SUPABASE_URL) &&
-    SUPABASE_ANON_KEY.length > 20 &&
-    SUPABASE_ANON_KEY.indexOf("PASTE_") !== 0;
-
-  var sb = null;
-  if (configured && window.supabase && window.supabase.createClient) {
-    sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+  // Same-origin JSON API. The session cookie is HttpOnly, so
+  // this file never sees a token or a password after sending it.
+  function api(path, options) {
+    options = options || {};
+    return fetch(path, {
+      method: options.method || "GET",
+      headers: { "Content-Type": "application/json" },
+      body: options.body ? JSON.stringify(options.body) : undefined,
+      credentials: "same-origin",
+    }).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (data) {
+        if (!res.ok || data.ok === false) {
+          throw new Error(data.error || "Something went wrong. Please try again.");
+        }
+        return data;
+      });
+    });
   }
 
   var state = {
-    user: null,        // Supabase auth user
-    profile: null,     // own row from profiles
+    profile: null,     // own profile from /api/me (null = logged out)
     settings: null,    // team_settings row (approved members)
     team: [],          // profiles list (approved members)
     gmails: [],        // own gmail_accounts rows only
@@ -101,67 +106,36 @@
   }
 
   function friendlyError(error) {
-    var msg = (error && error.message) || String(error || "Something went wrong.");
-    if (/invalid login credentials/i.test(msg)) {
-      return "That email and password do not match. Please check and try again.";
-    }
-    if (/already registered|already exists/i.test(msg)) {
-      return "An account with this email already exists. Please log in instead.";
-    }
-    if (/email not confirmed/i.test(msg)) {
-      return "Please confirm your email first, then log in. (Owner: you can turn off email confirmation in Supabase Auth settings.)";
-    }
-    if (/team is full/i.test(msg)) {
-      return "The Resultora team is full: 9 people maximum. Please ask the owner.";
-    }
-    if (/password/i.test(msg) && /short|least/i.test(msg)) {
-      return "Please use a longer password (at least 8 characters).";
-    }
-    return msg;
+    return (error && error.message) || "Something went wrong. Please try again.";
   }
 
   // ----------------------------------------------------------
   // Data loading
   // ----------------------------------------------------------
 
-  function loadProfile() {
-    return sb.from("profiles").select("*").eq("id", state.user.id).maybeSingle()
-      .then(function (res) {
-        if (res.error) throw res.error;
-        state.profile = res.data || null;
-      });
-  }
-
-  function loadApprovedData() {
-    return Promise.all([
-      sb.from("team_settings").select("*").eq("id", 1).maybeSingle(),
-      sb.from("profiles").select("id,name,email,role,status,created_at")
-        .order("created_at", { ascending: true }),
-      sb.from("gmail_accounts").select("*")
-        .order("created_at", { ascending: true }),
-    ]).then(function (results) {
-      results.forEach(function (res) { if (res.error) throw res.error; });
-      state.settings = results[0].data || null;
-      state.team = results[1].data || [];
-      state.gmails = results[2].data || [];
-    });
-  }
-
   function refresh() {
-    if (!state.user) { render(); return Promise.resolve(); }
-    return loadProfile()
-      .then(function () {
-        if (state.profile && state.profile.status === "approved") {
-          return loadApprovedData();
-        }
-        state.settings = null; state.team = []; state.gmails = [];
-        return null;
-      })
-      .then(render)
-      .catch(function (error) {
+    return api("/api/me").then(function (data) {
+      state.profile = data.profile;
+      state.settings = data.settings;
+      if (state.profile && state.profile.status === "approved") {
+        return Promise.all([api("/api/team"), api("/api/gmail-accounts")])
+          .then(function (results) {
+            state.team = results[0].team || [];
+            state.gmails = results[1].gmail_accounts || [];
+          });
+      }
+      state.settings = null; state.team = []; state.gmails = [];
+      return null;
+    }).then(render).catch(function (error) {
+      // Not logged in yet is normal, not an error to shout about.
+      if (/log in first/i.test(error.message)) {
+        state.profile = null; state.settings = null;
+        state.team = []; state.gmails = [];
+      } else {
         setMessage("error", friendlyError(error));
-        render();
-      });
+      }
+      render();
+    });
   }
 
   // ----------------------------------------------------------
@@ -174,18 +148,6 @@
       '<div class="brand"><span class="brand-mark">R</span><span>Resultora</span></div>' +
       messageHtml() + inner +
       "</section></main>";
-  }
-
-  function renderSetupNeeded() {
-    centerCard(
-      "<h1>Setup needed</h1>" +
-      '<p class="muted">Resultora is not connected to its database yet, so nobody can log in.</p>' +
-      "<p>Owner, please:</p>" +
-      "<p>1. Create a free Supabase project named <code>resultora</code>.</p>" +
-      "<p>2. Run <code>supabase-setup.sql</code> in the SQL Editor.</p>" +
-      "<p>3. Paste the Project URL and anon public key into <code>public/config.js</code>.</p>" +
-      "<p>4. Deploy again, then create <strong>your owner account first</strong> before you share the team link.</p>"
-    );
   }
 
   function renderAuth() {
@@ -239,19 +201,6 @@
       '<p class="muted">The owner did not approve this account, so there is nothing to see here. ' +
       "If this is a mistake, please talk to the owner.</p>" +
       '<button class="btn secondary" data-action="logout">Log out</button>'
-    );
-  }
-
-  function renderNoProfile() {
-    centerCard(
-      "<h1>Account not ready</h1>" +
-      '<p class="muted">You are logged in, but Resultora has no team profile for this account. ' +
-      "This can happen if the database setup was not run before sign-up, or if the owner removed you.</p>" +
-      '<p class="muted">Owner: run <code>supabase-setup.sql</code> in Supabase, then check again.</p>' +
-      '<div class="btn-row">' +
-        '<button class="btn" data-action="refresh">Check again</button>' +
-        '<button class="btn secondary" data-action="logout">Log out</button>' +
-      "</div>"
     );
   }
 
@@ -360,7 +309,7 @@
 
     return "<h1>Gmail accounts</h1>" +
       '<p class="muted">Your own Gmails, up to 10. Nobody else on the team can see or use them — ' +
-      "not even the owner. That rule is enforced in the database.</p>" +
+      "not even the owner. That rule is enforced on the server.</p>" +
       '<section class="card"><h2>Your Gmails (' + state.gmails.length + " of 10)</h2>" +
       (state.gmails.length
         ? rows
@@ -421,7 +370,7 @@
       "</section>" +
       '<section class="card"><h2>Do-not-contact list</h2>' +
       '<p class="muted">When a business says stop, it is blocked for the whole team, for good. ' +
-      "The list itself is already protected in the database; it will fill up when outreach starts.</p></section>";
+      "The list itself is already protected on the server; it will fill up when outreach starts.</p></section>";
     return html;
   }
 
@@ -457,7 +406,7 @@
     state.team.forEach(function (m) { counts[m.status] = (counts[m.status] || 0) + 1; });
 
     return "<h1>My page</h1>" +
-      '<p class="muted">Owner only. These switches are saved in the database and apply to the whole team.</p>' +
+      '<p class="muted">Owner only. These switches are saved on the server and apply to the whole team.</p>' +
       '<section class="card">' +
         switchHtml("real-sending", "Real sending: " + (s.real_sending ? "On" : "Off"),
           "Off means no real email can go to a business. Sending is not built yet, so even On sends nothing in this step — but the switch will stay as you leave it.",
@@ -508,9 +457,7 @@
   }
 
   function render() {
-    if (!configured || !sb) { renderSetupNeeded(); return; }
-    if (!state.user) { renderAuth(); return; }
-    if (!state.profile) { renderNoProfile(); return; }
+    if (!state.profile) { renderAuth(); return; }
     if (state.profile.status === "pending") { renderPending(); return; }
     if (state.profile.status === "rejected") { renderRejected(); return; }
     renderShell();
@@ -523,46 +470,23 @@
   function doAuth(form) {
     var email = form.email.value.trim();
     var password = form.password.value;
-    state.busy = true; setMessage(null); render();
-
-    var request;
-    if (state.authMode === "signup") {
-      var name = form.name.value.trim();
-      if (!name) {
-        state.busy = false;
-        setMessage("warn", "Please write your name.");
-        render(); return;
-      }
-      if (password.length < 8) {
-        state.busy = false;
-        setMessage("warn", "Please use a password with at least 8 characters.");
-        render(); return;
-      }
-      request = sb.auth.signUp({
-        email: email,
-        password: password,
-        options: {
-          data: { name: name },
-          emailRedirectTo: teamLink(),
-        },
-      });
-    } else {
-      request = sb.auth.signInWithPassword({ email: email, password: password });
+    var signup = state.authMode === "signup";
+    var name = signup ? form.name.value.trim() : "";
+    if (signup && !name) {
+      setMessage("warn", "Please write your name."); render(); return;
     }
-
-    request.then(function (res) {
+    if (signup && password.length < 8) {
+      setMessage("warn", "Please use a password with at least 8 characters.");
+      render(); return;
+    }
+    state.busy = true; setMessage(null); render();
+    api(signup ? "/api/signup" : "/api/login", {
+      method: "POST",
+      body: signup ? { name: name, email: email, password: password }
+                   : { email: email, password: password },
+    }).then(function () {
       state.busy = false;
-      if (res.error) {
-        setMessage("error", friendlyError(res.error));
-        render(); return;
-      }
-      if (state.authMode === "signup" && !res.data.session) {
-        setMessage("good",
-          "Account made. Please confirm your email, then log in. The owner must still approve you.");
-        state.authMode = "login";
-        render(); return;
-      }
-      // onAuthStateChange loads the profile and re-renders.
+      return refresh();
     }).catch(function (error) {
       state.busy = false;
       setMessage("error", friendlyError(error));
@@ -571,9 +495,9 @@
   }
 
   function updateProfileStatus(id, status) {
-    sb.from("profiles").update({ status: status }).eq("id", id)
-      .then(function (res) {
-        if (res.error) throw res.error;
+    api("/api/team/" + encodeURIComponent(id) + "/" +
+        (status === "approved" ? "approve" : "reject"), { method: "POST" })
+      .then(function () {
         setMessage("good", status === "approved"
           ? "Approved. They can now log in and see Resultora."
           : "Done. They no longer have access.");
@@ -586,9 +510,8 @@
   }
 
   function updateSettings(patch, doneText) {
-    sb.from("team_settings").update(patch).eq("id", 1)
-      .then(function (res) {
-        if (res.error) throw res.error;
+    api("/api/settings", { method: "PATCH", body: patch })
+      .then(function () {
         setMessage("good", doneText);
         return refresh();
       })
@@ -604,10 +527,8 @@
     if (form.id === "auth-form") { doAuth(form); return; }
 
     if (form.id === "name-form") {
-      sb.from("profiles").update({ name: form.name.value.trim() })
-        .eq("id", state.profile.id)
-        .then(function (res) {
-          if (res.error) throw res.error;
+      api("/api/me", { method: "PATCH", body: { name: form.name.value.trim() } })
+        .then(function () {
           setMessage("good", "Name saved.");
           return refresh();
         })
@@ -640,8 +561,8 @@
     } else if (action === "menu") {
       state.menuOpen = !state.menuOpen; render();
     } else if (action === "logout") {
-      sb.auth.signOut().then(function () {
-        state.user = null; state.profile = null;
+      api("/api/logout", { method: "POST" }).catch(function () {}).then(function () {
+        state.profile = null;
         state.settings = null; state.team = []; state.gmails = [];
         state.page = "dashboard";
         setMessage("good", "You are logged out.");
@@ -657,9 +578,9 @@
       }
     } else if (action === "remove") {
       if (window.confirm("Remove this person completely? This frees one of the 9 seats.")) {
-        sb.from("profiles").delete().eq("id", el.getAttribute("data-id"))
-          .then(function (res) {
-            if (res.error) throw res.error;
+        api("/api/team/" + encodeURIComponent(el.getAttribute("data-id")) + "/remove",
+            { method: "POST" })
+          .then(function () {
             setMessage("good", "Person removed. The seat is free.");
             return refresh();
           })
@@ -701,11 +622,9 @@
 
     var gmailId = el.getAttribute && el.getAttribute("data-gmail-limit");
     if (gmailId) {
-      sb.from("gmail_accounts")
-        .update({ daily_limit: parseInt(el.value, 10) })
-        .eq("id", gmailId)
-        .then(function (res) {
-          if (res.error) throw res.error;
+      api("/api/gmail-accounts/" + encodeURIComponent(gmailId), {
+          method: "PATCH", body: { daily_limit: parseInt(el.value, 10) } })
+        .then(function () {
           setMessage("good", "Daily limit saved.");
           return refresh();
         })
@@ -717,32 +636,5 @@
   // Start
   // ----------------------------------------------------------
 
-  if (!configured || !sb) {
-    render();
-  } else {
-    sb.auth.getSession().then(function (res) {
-      state.user = (res.data.session && res.data.session.user) || null;
-      if (state.user) return refresh();
-      render();
-      return null;
-    }).catch(function (error) {
-      setMessage("error", friendlyError(error));
-      render();
-    });
-
-    sb.auth.onAuthStateChange(function (event, session) {
-      var newUser = (session && session.user) || null;
-      var sameUser = state.user && newUser && state.user.id === newUser.id;
-      state.user = newUser;
-      if (!newUser) {
-        state.profile = null; state.settings = null;
-        state.team = []; state.gmails = [];
-        render();
-        return;
-      }
-      if (event === "TOKEN_REFRESHED" && sameUser && state.profile) return;
-      // Defer: calling Supabase inside this callback can deadlock.
-      setTimeout(refresh, 0);
-    });
-  }
+  refresh();
 })();
