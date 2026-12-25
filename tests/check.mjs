@@ -567,6 +567,7 @@ const googleFetch = globalThis.fetch;
 const fetchedUrls = [];
 let lastCity = "";
 let lastOverpassQuery = "";
+const overpassUrls = [];
 const year = new Date().getFullYear();
 const el = (id, tags) => ({ type: "node", id, tags });
 const citySets = {
@@ -645,11 +646,16 @@ globalThis.fetch = async (input, init = {}) => {
     if (q.includes("Failtown")) return jsonRes({ error: "boom" }, 500);
     if (q.includes("Nowhereville")) return jsonRes([]);
     return jsonRes([{ lat: "53.8", lon: "-1.55",
-      boundingbox: ["53.7", "53.9", "-1.65", "-1.45"] }]);
+      boundingbox: ["53.0", "54.6", "-2.4", "-0.7"] }]);
   }
-  if (url === "https://overpass-api.de/api/interpreter") {
+  if (url.includes("/api/interpreter") || url.includes("overpass")) {
+    overpassUrls.push(url);
     lastOverpassQuery = decodeURIComponent(
       String(init.body).replace(/^data=/, ""));
+    // First mirror always fails (timeout-style) to prove fallback works.
+    if (url === "https://overpass.private.coffee/api/interpreter") {
+      throw new Error("simulated mirror timeout");
+    }
     return jsonRes({ elements: citySets[lastCity] || [] });
   }
   const parsed = new URL(url);
@@ -692,6 +698,12 @@ const run = await call("/api/research/run", { method: "POST",
           count: 10, need: "any" } });
 check("research run maps niche to OSM tags (amenity=restaurant)",
   run.status === 200 && lastOverpassQuery.includes('["amenity"="restaurant"]'));
+check("overpass fallback: private.coffee fails, maps.mail.ru answers",
+  overpassUrls[0] === "https://overpass.private.coffee/api/interpreter" &&
+  overpassUrls[1] === "https://maps.mail.ru/osm/tools/overpass/api/interpreter" &&
+  run.status === 200);
+check("bbox clamped to 0.18 degrees around city centre in query",
+  lastOverpassQuery.includes("(53.62,-1.73,53.98,-1.37)"));
 check("run summary: found 8, kept 4, excluded 4 with reasons",
   run.data.run.found_count === 8 && run.data.run.kept_count === 4 &&
   run.data.run.excluded_count === 4 &&
@@ -854,7 +866,7 @@ const failRunRes = await call("/api/research/run", { method: "POST",
   body: { niche: "Restaurants", city: "Failtown", count: 5 } });
 check("source failure = clear 502, nothing saved",
   failRunRes.status === 502 &&
-  /did not answer/.test(failRunRes.data.error));
+  /busy right now/.test(failRunRes.data.error) && /smaller city/.test(failRunRes.data.error));
 const afterFail = await call("/api/businesses", { cookie: relogin.cookie });
 check("failed run recorded honestly",
   afterFail.data.runs[0].status === "failed" &&

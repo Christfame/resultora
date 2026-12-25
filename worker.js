@@ -1490,14 +1490,14 @@ async function geocodeCity(city, country) {
   if (bb.length !== 4 || bb.some((n) => !Number.isFinite(n))) {
     const lat = Number(row.lat), lon = Number(row.lon);
     if (!Number.isFinite(lat) || !Number.isFinite(lon)) throw new Error("city_not_found");
-    return { south: lat - 0.15, north: lat + 0.15, west: lon - 0.15, east: lon + 0.15 };
+    return { south: lat - 0.18, north: lat + 0.18, west: lon - 0.18, east: lon + 0.18 };
   }
   // Keep the box city-sized so one Overpass request stays light.
   const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
   const lat = Number(row.lat), lon = Number(row.lon);
   return {
-    south: clamp(bb[0], lat - 0.35, lat), north: clamp(bb[1], lat, lat + 0.35),
-    west: clamp(bb[2], lon - 0.35, lon), east: clamp(bb[3], lon, lon + 0.35),
+    south: clamp(bb[0], lat - 0.18, lat), north: clamp(bb[1], lat, lat + 0.18),
+    west: clamp(bb[2], lon - 0.18, lon), east: clamp(bb[3], lon, lon + 0.18),
   };
 }
 
@@ -1508,7 +1508,7 @@ function overpassQuery(selectors, bbox, limit) {
       .map(([k, v]) => `["${k}"="${String(v).replace(/"/g, "")}"]`).join("");
     return `nwr${tags}(${box});`;
   });
-  return `[out:json][timeout:25];(${parts.join("")});out center tags ${limit};`;
+  return `[out:json][timeout:15];(${parts.join("")});out center tags ${limit};`;
 }
 
 async function fetchBusinessesFromSource({ niche, ownNiche, city, country, limit }) {
@@ -1517,7 +1517,7 @@ async function fetchBusinessesFromSource({ niche, ownNiche, city, country, limit
   if (ownNiche) {
     const box = `${bbox.south},${bbox.west},${bbox.north},${bbox.east}`;
     const term = normKey(ownNiche).replace(/ /g, ".*").replace(/[^a-z0-9.*]/g, "");
-    query = `[out:json][timeout:25];(` +
+    query = `[out:json][timeout:15];(` +
       `nwr["name"~"${term}",i](${box});` +
       `nwr["craft"~"${term}",i](${box});` +
       `nwr["shop"~"${term}",i](${box});` +
@@ -1527,18 +1527,34 @@ async function fetchBusinessesFromSource({ niche, ownNiche, city, country, limit
   } else {
     query = overpassQuery(niche.selectors, bbox, limit);
   }
-  const res = await fetchWithTimeout("https://overpass-api.de/api/interpreter", {
-    method: "POST",
-    headers: {
-      "User-Agent": SOURCE_UA,
-      "Content-Type": "application/x-www-form-urlencoded",
-      Accept: "application/json",
-    },
-    body: "data=" + encodeURIComponent(query),
-  }, 30000);
-  if (!res.ok) throw new Error("source_failed");
-  const data = await res.json().catch(() => null);
-  if (!data || !Array.isArray(data.elements)) throw new Error("source_failed");
+  // Public Overpass mirrors vary in speed; try each once, in order,
+  // with the same query. Only fail if every mirror fails.
+  const OVERPASS_ENDPOINTS = [
+    "https://overpass.private.coffee/api/interpreter",
+    "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+    "https://overpass-api.de/api/interpreter",
+  ];
+  let data = null;
+  for (const endpoint of OVERPASS_ENDPOINTS) {
+    try {
+      const res = await fetchWithTimeout(endpoint, {
+        method: "POST",
+        headers: {
+          "User-Agent": SOURCE_UA,
+          "Content-Type": "application/x-www-form-urlencoded",
+          Accept: "application/json",
+        },
+        body: "data=" + encodeURIComponent(query),
+      }, 18000);
+      if (!res.ok) continue;
+      const parsed = await res.json().catch(() => null);
+      if (parsed && Array.isArray(parsed.elements)) { data = parsed; break; }
+    } catch (err) {
+      // Timeout or network error on this mirror: try the next one.
+      continue;
+    }
+  }
+  if (!data) throw new Error("source_failed");
   return data.elements.map((el) => {
     const t = el.tags || {};
     const website = cleanText(t.website || t["contact:website"] || t.url || "", 300);
@@ -1863,8 +1879,9 @@ async function runResearch(db, env, user, input) {
       return failRun(`We could not find "${input.city}" on the map. ` +
         "Please check the city name and try again.");
     }
-    return failRun("The free business data source did not answer. " +
-      "Nothing was saved. Please try again in a few minutes.");
+    return failRun("The free business data source is busy right now. " +
+      "Nothing was saved. Please try again in a few minutes, " +
+      "or try a smaller city.");
   }
 
   // Team-wide dedupe + permanent stop list.
