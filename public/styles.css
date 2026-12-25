@@ -328,3 +328,15 @@ code {
   accent-color: var(--green);
 }
 textarea { line-height: 1.5; resize: vertical; }
+
+.report-table { width: 100%; border-collapse: collapse; font-size: 15px; }
+.report-table th, .report-table td {
+  text-align: left; padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+}
+.report-table th { color: var(--muted); font-weight: 600; }
+@media print {
+  .side, .btn, .btn-row, .menu-toggle { display: none !important; }
+  .shell { display: block; }
+  .main { max-width: none; }
+}

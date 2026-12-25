@@ -5,15 +5,13 @@ business may be missing, and start a friendly, honest conversation by
 email. Conversation comes first, never a sales pitch. The goal is to
 help businesses earn more in 2027 and after.
 
-**This is Step 4: accounts + Gmail connect + business research.**
-The preview (made-up data) was approved first, then real accounts
-(Step 2), then Gmail connect (Step 3). This step adds research:
-pick a niche and city, find real businesses, check each one's own
-website, prove one real problem where possible, and draft a unique
-message for human approval. **Nothing in this step can email a
-real business** — approved drafts wait for the sending step. The
-only email the app can send is still a test from a member's Gmail
-**to that same Gmail only**.
+**Resultora is complete:** accounts, Gmail connect, business
+research, approved sending, follow-ups (3/7/14 days), reply
+handling, reports, free check, Test the AI, feedback, ideas
+library management, AI lessons, and account security. A person
+must approve **and tap Send** for every email, follow-up and
+reply answer — nothing is ever auto-sent. The scheduled job
+only prepares due follow-up drafts and checks for replies.
 
 Everything runs on **Cloudflare's free plan** — Workers for hosting
 and the API, **Cloudflare D1** for the database. **No Supabase**, and
@@ -34,7 +32,12 @@ Cloudflare Worker (worker.js)
      /api/gmail/connect, /api/gmail/callback,
      /api/do-not-contact, /api/settings,
      /api/ideas, /api/businesses, /api/research/run,
-     /api/drafts/:id (edit), /api/drafts/:id/approve|reject
+     /api/drafts/:id (edit), /api/drafts/:id/approve|reject|send,
+     /api/follow-ups, /api/replies, /api/replies/check,
+     /api/reports, /api/dashboard, /api/free-check, /api/test-ai,
+     /api/feedback, /api/lessons, /api/me/password|sessions
+  -> Cron trigger (every 5 minutes): prepare due follow-ups +
+     check replies. NEVER sends email.
   -> Google OAuth + Gmail API (server-side only)
   -> OpenStreetMap (Nominatim + Overpass) + business websites
      (research, server-side only, SSRF-guarded)
@@ -76,27 +79,33 @@ Cloudflare Worker (worker.js)
   are never taken from the browser, so nobody can promote themselves.
 - The do-not-contact list is **permanent**: approved members can read
   and add, but there is no update or delete.
-- **Real sending starts OFF.** Even when the owner turns it On,
-  Step 4 research cannot send anything to a business.
+- **Real sending starts OFF** in code; the owner controls it.
+  Sending also requires: approved draft + all 3 ticks, business
+  not on the stop list, business never emailed before by anyone
+  on the team, Pause off, the chosen Gmail connected, today's
+  daily/warm-up limit not reached, a real recipient email, and
+  the owner's business name + real business address saved.
+  A claim row is written before Gmail is called, so a
+  double-click or retry cannot send twice.
 - Passwords are hashed with PBKDF2 and a per-user salt — never stored
   plain. Sessions use a random token in an HttpOnly cookie; only the
   token's SHA-256 hash is stored. Log-in errors are generic, and
   sign-up/log-in are rate-limited.
 
-- The only email this step can send is **"Send test to myself"**:
-  from a member's connected Gmail **to that same Gmail**, max 5 per
-  hour per Gmail. It works while Real sending is Off (no business
-  can receive it), but **Pause everyone blocks even test emails**.
+- **"Send test to myself"** sends from a member's connected Gmail
+  **to that same Gmail**, max 5 per hour per Gmail. It works while
+  Real sending is Off, but **Pause everyone blocks even test emails**.
+- Members can change their own password (current password
+  required), see their logins, and sign out everywhere else. The
+  owner can set a **temporary password** for a member; that member
+  must change it at next login before using the app.
 
-**Honest limits of this step:** there is no email verification and no
-password-reset email yet. The owner's approval is the gate: a new
-account sees nothing until the owner approves it. If someone forgets
-their password, the owner removes them and they sign up again.
-Google sign-in also has testing-mode limits — see the Google setup
-section below.
+**Honest limits:** there is still no email verification and no
+password-reset email. The owner's approval is the gate, and the
+owner-set temporary password covers forgotten passwords.
 
 
-## Step 4: business research + approval queue
+## Business research + approval queue
 
 **Source honesty:** businesses come from **OpenStreetMap** free open
 data for now (Nominatim finds the city, one Overpass request per run
@@ -152,8 +161,10 @@ How a run works:
    it is never a name-swap template.
 7. Drafts are editable. **Approve requires ticking still open,
    independent, and right person** — enforced on the server.
-   Approved = **"Ready to send (sending step next)"**; nothing is
-   sent in this step, whatever Real sending says. Editing an
+   Approved = ready to send. The sender then chooses which of
+   their connected Gmails sends it (the picker shows sent today,
+   today's limit and warm-up status), confirms the exact
+   recipient/subject/body, and taps Send. Editing an
    approved draft sends it back to draft. Businesses are
    team-visible so two members never email the same business;
    drafts belong to their creator — not even the owner can read or
@@ -162,19 +173,25 @@ How a run works:
 
 The **Ideas library** page lists every check/idea (sign to look
 for, what it may cost them, service that helps, one first
-question), all labelled **"Still testing"** until about 300 real
-emails show what works.
+question), labelled **"Still testing"** until about 300 real
+emails show what works; after that, ideas with more interested
+replies score higher in Reports. The team can add ideas; the
+owner or the creator can edit or switch an idea off. About
+1 business in 5 gets a newer-idea test draft, labelled as such.
 
-**Deploy notes for Step 4:** no manual database migration — the
-Worker creates `research_runs`, `businesses` and `drafts` itself on
-the first API call (additive only). Optional: add the Workers AI
-binding (`[ai] binding = "AI"` in `wrangler.toml`, already added)
-for AI drafting; if deploying through the Cloudflare API instead of
-wrangler, add an `ai` binding named `AI` to the Worker metadata and
-keep the existing D1 + secret bindings. Without the AI binding,
-research and drafting still work with the built-in writer.
-`GET /api/health` reports `step: "4-research"`, `aiSetup`, and
-`researchSource`.
+**Deploy notes:** no manual database migration — the Worker
+creates all tables itself on the first API call (additive only,
+including `sent_emails`, `follow_ups`, `replies`, `feedback`,
+`ideas`, `ai_lessons` and the extra columns). Keep the D1, AI
+and secret bindings. **Cron:** `wrangler.toml` declares
+`crons = ["*/5 * * * *"]`; if deploying through the Cloudflare
+API instead of wrangler, the cron must ALSO be added through
+the Worker schedules endpoint
+(`PUT /accounts/{account_id}/workers/scripts/resultora/schedules`
+with `[{"cron":"*/5 * * * *"}]`), or follow-up preparation and
+reply checking only happen when someone taps Check now / opens
+Follow-ups. `GET /api/health` reports `step: "complete"`,
+`gmailSetup`, `aiSetup`, and `researchSource`.
 
 **Honest limits:** OpenStreetMap coverage varies by city and niche —
 some niches (e.g. authors, backflow testing) are thin in OSM and
@@ -183,8 +200,55 @@ Website checks read only the homepage and one contact page, so
 "no booking/social/contact" means "not found on the pages checked"
 (the proof says exactly that). One run researches at most 50
 businesses and may keep fewer after exclusions/need filtering.
-Reply-reading, sending, follow-ups, free check and reports are
-still later steps.
+
+
+## Sending, follow-ups and replies
+
+- **Sending:** approved draft → choose which own connected Gmail
+  sends (picker shows sent today / today's limit / warm-up) →
+  confirm the exact recipient, subject and body → Send. The
+  server enforces every gate listed above, records the sent
+  email with Gmail message/thread IDs, counts it against the
+  Gmail's day, marks the business contacted, and schedules
+  follow-ups at **3, 7 and 14 days**. Warm-up, when on, starts
+  at **5/day and grows to the daily limit over 21 days**.
+  Two members can never email the same business.
+- **Follow-ups:** the 5-minute cron (and opening Replies)
+  prepares due follow-up drafts — each one unique to the
+  business, detail and stage. Any real reply, stop, or Pause
+  stops them. Each follow-up must be approved, then sent from
+  a chosen Gmail under the same limits. **The cron never sends.**
+- **Reply reading is opt-in per Gmail.** Normal connect is
+  **send-only**. Tapping **Enable reply reading** reconnects
+  that one Gmail and additionally requests `gmail.readonly`;
+  granted scopes are stored per Gmail. Only then does Resultora
+  check replies — every 5 minutes via cron, plus **Check now** —
+  and it only opens **threads Resultora sent**, matching the
+  business it emailed. Unrelated inbox mail is never read.
+- **Reply answers** follow the spec exactly (price, free check,
+  robot, where, real, interested, not-now snooze, wrong person,
+  already-has-someone, wants-call 3pm–8pm Lagos Mon–Fri,
+  no-calls, and more). **Stop / clear no:** no answer is sent and
+  the business is blocked team-wide permanently. **Angry, legal
+  or sad:** nothing is drafted, follow-ups stop, a person is
+  flagged. **Automatic reply:** wait. **Unsure / other
+  language:** a person writes it. Every answer needs
+  approve/edit/reject, then a human Send.
+- **Reports:** researched, True detail vs General, approved,
+  sent, follow-ups due/sent, replies by type, interested,
+  stops, per-member, per-niche and per-idea performance
+  ("Still testing" until 300 sent, then score boosts).
+  Counts only — no member sees another's Gmails.
+- **Free check:** enter a website, get the same checks as a
+  simple one-page report to copy or print.
+- **Test the AI:** sample niche/detail → draft preview, clearly
+  labelled test; nothing saved or sent.
+- **Feedback:** members submit; the owner sees all and marks done.
+- **Settings:** services list, owner-approved AI lessons
+  (add/undo, used in AI draft prompts), password change,
+  session list, sign out everywhere else.
+- **My page (owner):** overview counts, pending approvals,
+  Real sending / Pause switches, business name + address.
 
 ## Deploy (owner, in this order)
 
@@ -225,9 +289,9 @@ not set up yet — nothing crashes.
    - Privacy policy URL:
      `https://resultora.christfame.workers.dev/privacy`
      (the Worker serves this page publicly, no login needed).
-   - Add the scopes Resultora asks for (below). If
-     `gmail.readonly` was added earlier, **remove it** from
-     Data access — Resultora no longer asks for it (see below).
+   - Add the scopes Resultora asks for (below). The default
+     connect is send-only; `gmail.readonly` is only requested
+     when a member explicitly enables reply reading (below).
    - **Test users**: add every Gmail your team will connect
      (up to 10 per member). In Testing status, only these test
      users can connect.
@@ -257,15 +321,17 @@ not set up yet — nothing crashes.
 | Scope | Why |
 | --- | --- |
 | `openid`, `email` | Know which Gmail was connected. |
-| `https://www.googleapis.com/auth/gmail.send` | Send email from that Gmail (test to self now; approved outreach later). |
+| `https://www.googleapis.com/auth/gmail.send` | Send email from that Gmail (test to self, approved outreach, follow-ups, reply answers). |
+| `https://www.googleapis.com/auth/gmail.readonly` | **Only** when a member taps "Enable reply reading" and reconnects that Gmail: show replies in threads Resultora sent. |
 
-> **`gmail.readonly` was removed on purpose.** Reply-reading is not
-> built yet, and `gmail.readonly` is a Google **restricted** scope:
-> asking for it during verification can trigger a paid third-party
-> security assessment. Resultora therefore does not request it now.
-> Re-adding it later (to show replies) requires Google verification
-> first — do not re-add it to the consent screen or the code until
-> that verification step is done.
+> **`gmail.readonly` is opt-in on purpose.** It is a Google
+> **restricted** scope: asking for it during verification can
+> trigger a paid third-party security assessment. That is why
+> the default connect flow stays send-only and existing
+> connections are never silently upgraded. Members who enable
+> reply reading will see Google's unverified-app warning again
+> until verification passes. Plan Google verification before
+> asking the whole team to enable reply reading.
 
 **Honest Google limits — the unverified-app warning:**
 
@@ -316,10 +382,10 @@ node tests/check.mjs
 - Members sign in to Gmail on **Google's own page**. Resultora never
   sees a Gmail password. OAuth state is random, hashed, tied to the
   member, single-use, and expires in 10 minutes.
-- Resultora does not request `gmail.readonly`, so it cannot read
-  any inbox email. When reply-reading is built later, only
-  replies to emails the app sent will be opened, and only after
-  Google verification for that scope.
+- Default Gmail connect is send-only and cannot read inbox
+  email. Reply reading is enabled per Gmail by explicit
+  reconnect with `gmail.readonly`; Resultora then only opens
+  threads it sent, from the business it emailed.
 - The public privacy policy lives at `/privacy` on the Worker
   (Google consent privacy policy URL:
   `https://resultora.christfame.workers.dev/privacy`).
@@ -327,11 +393,12 @@ node tests/check.mjs
   security headers, and serves only `public/` — the schema file and
   this README are not reachable from the web.
 
-## Not built yet
+## Not built yet / honest limits
 
 - The Overture Maps pipeline (offline extract into D1) to replace
   or supplement OpenStreetMap research.
-- Sending approved drafts, follow-ups (3 / 7 / 14 days), reply
-  handling (needs Google verification for `gmail.readonly`), free
-  check, reports, feedback.
-- Pages for those exist in the menu, clearly labelled "soon".
+- Google verification (removes the unverified-app warning;
+  `gmail.readonly` may need a security assessment).
+- Live Gmail sending/reply reading is tested locally with mocked
+  Google APIs; the first real send and first real reply should
+  be checked by the owner before the team relies on them.

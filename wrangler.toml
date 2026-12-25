@@ -41,3 +41,13 @@ database_id = "4f3e5fed-6895-49fa-b3ad-aba0b50a4dbc"
 # metadata as well, and keep existing secret bindings.
 [ai]
 binding = "AI"
+
+# Every 5 minutes: prepare due follow-up drafts and check
+# replies for Gmails with reply reading enabled. The scheduled
+# job NEVER sends email — a person approves and taps Send.
+# If deploying via the Cloudflare API instead of wrangler, the
+# parent must also add this cron via the Worker schedules
+# endpoint (PUT /accounts/{id}/workers/scripts/resultora/schedules
+# with [{"cron":"*/5 * * * *"}]).
+[triggers]
+crons = ["*/5 * * * *"]

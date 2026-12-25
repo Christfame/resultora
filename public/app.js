@@ -1,9 +1,9 @@
 // ============================================================
-// Resultora — Step 4: accounts + Gmail connect + research
-// Sign up / log in, owner approval, team list, connect your own
-// Gmails on Google's page, send a test email to yourself, owner
-// switches, business research with unique drafts and approval.
-// Nothing here can email a real business yet.
+// Resultora — complete app: accounts, Gmail connect (send-only
+// by default; reply reading only after an explicit reconnect),
+// research, approved sending, follow-ups, replies, reports,
+// free check, Test the AI, feedback, settings and owner page.
+// A person approves and taps Send for every email.
 //
 // The app talks only to its own Worker API (/api/*, same origin),
 // backed by Cloudflare D1. All safety rules are enforced on the
@@ -41,6 +41,9 @@
     businesses: [],    // team-visible researched businesses
     runs: [],          // recent research runs
     ideasData: null,   // niches + ideas library from /api/ideas
+    dashboard: null, reports: null, followUps: [], replies: [],
+    feedback: [], lessons: [], sessions: [],
+    freeCheck: null, testAi: null, busyAction: null,
     busyResearch: false,
     researchForm: { niche: "Restaurants", own_niche: "", city: "",
                     country: "", count: 10, need: "any" },
@@ -58,22 +61,17 @@
     { id: "starthere", label: "Start here" },
     { id: "gmails", label: "Gmail accounts" },
     { id: "team", label: "Team" },
-    { id: "replies", label: "Replies", soon: true },
+    { id: "replies", label: "Replies" },
     { id: "businesses", label: "Businesses" },
     { id: "ideas", label: "Ideas library" },
-    { id: "freecheck", label: "Free check", soon: true },
-    { id: "reports", label: "Reports", soon: true },
+    { id: "freecheck", label: "Free check" },
+    { id: "testai", label: "Test the AI" },
+    { id: "reports", label: "Reports" },
     { id: "settings", label: "Settings" },
-    { id: "feedback", label: "Feedback", soon: true },
+    { id: "feedback", label: "Feedback" },
     { id: "mypage", label: "My page", ownerOnly: true },
   ];
 
-  var SOON_TEXT = {
-    replies: "When a business replies, the reply will come here. The AI will craft an answer, and you will approve, edit or reject it before anything is sent back.",
-    freecheck: "A free one-page check for one business will be made here. A person reviews it before it goes out.",
-    reports: "What was sent, who replied, and which ideas work best will be shown here.",
-    feedback: "Tell the owner what you liked, what confused you, what is broken, and what is missing. This page comes in a later step.",
-  };
 
   // ----------------------------------------------------------
   // Small helpers
@@ -127,7 +125,11 @@
       state.gmailSetup = !!data.gmail_setup;
       if (state.profile && state.profile.status === "approved") {
         return Promise.all([api("/api/team"), api("/api/gmail-accounts"),
-                            api("/api/businesses"), api("/api/ideas")])
+                            api("/api/businesses"), api("/api/ideas"),
+                            api("/api/dashboard"), api("/api/reports"),
+                            api("/api/follow-ups"), api("/api/replies"),
+                            api("/api/feedback"), api("/api/lessons"),
+                            api("/api/me/sessions")])
           .then(function (results) {
             state.team = results[0].team || [];
             state.gmails = results[1].gmail_accounts || [];
@@ -135,10 +137,19 @@
             state.businesses = results[2].businesses || [];
             state.runs = results[2].runs || [];
             state.ideasData = results[3];
+            state.dashboard = results[4];
+            state.reports = results[5];
+            state.followUps = results[6].follow_ups || [];
+            state.replies = results[7].replies || [];
+            state.feedback = results[8].feedback || [];
+            state.lessons = results[9].lessons || [];
+            state.sessions = results[10].sessions || [];
           });
       }
       state.settings = null; state.team = []; state.gmails = [];
       state.businesses = []; state.runs = []; state.ideasData = null;
+      state.dashboard = null; state.reports = null; state.followUps = [];
+      state.replies = []; state.feedback = []; state.lessons = [];
       return null;
     }).then(render).catch(function (error) {
       // Not logged in yet is normal, not an error to shout about.
@@ -221,6 +232,22 @@
     );
   }
 
+  function renderMustChange() {
+    centerCard(
+      "<h1>Change your password</h1>" +
+      '<p class="muted">The owner set a temporary password for you. ' +
+      "Please choose your own password now.</p>" +
+      '<form id="must-change-form">' +
+      '<label for="current-password">Temporary password</label>' +
+      '<input id="current-password" name="current_password" type="password" autocomplete="current-password" required>' +
+      '<label for="new-password">New password</label>' +
+      '<input id="new-password" name="new_password" type="password" autocomplete="new-password" required>' +
+      '<p class="muted small">Use at least 8 characters.</p>' +
+      '<button class="btn" type="submit">Save new password</button></form>' +
+      '<div class="btn-row"><button class="btn secondary" data-action="logout">Log out</button></div>'
+    );
+  }
+
   // ----------------------------------------------------------
   // Approved shell + pages
   // ----------------------------------------------------------
@@ -231,7 +258,7 @@
     }).map(function (p) {
       return '<button class="nav-btn' + (state.page === p.id ? " active" : "") +
         '" data-action="nav" data-page="' + p.id + '">' + esc(p.label) +
-        (p.soon ? '<span class="soon">soon</span>' : "") + "</button>";
+        "" + "</button>";
     }).join("");
 
     return '<aside class="side">' +
@@ -257,76 +284,74 @@
   }
 
   function pageDashboard() {
-    var approved = state.team.filter(function (m) { return m.status === "approved"; }).length;
-    var pending = state.team.filter(function (m) { return m.status === "pending"; }).length;
+    var d = state.dashboard || { totals: {}, mine: {} };
+    var t = d.totals || {}, mine = d.mine || {};
     var connected = state.gmails.filter(function (g) { return g.status === "connected"; });
-    var myDrafts = state.businesses.filter(function (b) {
-      return b.draft && b.draft.mine && b.draft.status === "draft";
-    }).length;
-    var ready = state.businesses.filter(function (b) {
-      return b.draft && b.draft.status === "approved";
-    }).length;
     var nextStep = connected.length === 0
-      ? "<strong>Next step:</strong> connect your first Gmail on the <strong>Gmail accounts</strong> page. You sign in on Google's own page."
+      ? "<strong>Next step:</strong> connect your first Gmail on the <strong>Gmail accounts</strong> page."
       : connected.every(function (g) { return !g.last_test_at; })
-        ? "<strong>Next step:</strong> send yourself a test email from the <strong>Gmail accounts</strong> page, so you can see the connection works."
-        : myDrafts > 0
-          ? "<strong>Next step:</strong> review your " + myDrafts +
-            " draft message(s) on the <strong>Businesses</strong> page. Tick still open, independent, right person, then approve."
-          : state.businesses.length === 0
-            ? "<strong>Next step:</strong> pick a niche and a city on the <strong>Businesses</strong> page and start research."
-            : "<strong>Next step:</strong> research more businesses, or wait for the sending step. " +
-              ready + " message(s) are approved and ready.";
-
-    return "<h1>Hello, " + esc(firstName()) + "</h1>" +
-      statusBadges() +
+        ? "<strong>Next step:</strong> send yourself a test email from <strong>Gmail accounts</strong>."
+        : d.new_replies > 0
+          ? "<strong>Next step:</strong> you have " + d.new_replies + " new repl" + (d.new_replies === 1 ? "y" : "ies") + " waiting on the <strong>Replies</strong> page."
+          : d.followups_due > 0
+            ? "<strong>Next step:</strong> " + d.followups_due + " follow-up(s) are due. Approve each one on the <strong>Replies</strong> page before sending."
+            : d.approved_ready > 0
+              ? "<strong>Next step:</strong> " + d.approved_ready + " approved message(s) are ready. Choose your Gmail on <strong>Businesses</strong> and tap Send."
+              : state.businesses.length === 0
+                ? "<strong>Next step:</strong> pick a niche and a city on <strong>Businesses</strong> and start research."
+                : "<strong>Next step:</strong> review drafts on <strong>Businesses</strong>, or research more businesses.";
+    function stat(n, label, page) {
+      return '<section class="card"><div class="stat">' + (n || 0) + '</div><p class="muted">' + label + "</p>" +
+        (page ? '<div class="btn-row"><button class="btn small-btn" data-action="nav" data-page="' + page + '">Open</button></div>' : "") + "</section>";
+    }
+    return "<h1>Hello, " + esc(firstName()) + "</h1>" + statusBadges() +
       '<section class="card"><h2>Your next step</h2><p>' + nextStep + "</p>" +
-      '<div class="btn-row"><button class="btn small-btn" data-action="nav" data-page="starthere">Open Start here</button></div></section>' +
+      '<div class="btn-row"><button class="btn small-btn" data-action="nav" data-page="starthere">Open Start here</button>' +
+      '<button class="btn small-btn secondary" data-action="check-replies">Check replies now</button></div></section>' +
       '<div class="grid">' +
-        '<section class="card"><div class="stat">' + approved + '</div><p class="muted">approved team members (of 9)</p></section>' +
-        '<section class="card"><div class="stat">' + connected.length + ' / 10</div><p class="muted">your connected Gmails</p></section>' +
-        '<section class="card"><div class="stat">' + state.businesses.length + '</div><p class="muted">businesses researched by the team</p>' +
-        '<div class="btn-row"><button class="btn small-btn" data-action="nav" data-page="businesses">Open Businesses</button></div></section>' +
-        (isOwner()
-          ? '<section class="card"><div class="stat">' + pending + '</div><p class="muted">people waiting for your approval</p>' +
-            (pending ? '<div class="btn-row"><button class="btn small-btn" data-action="nav" data-page="team">Review on Team page</button></div>' : "") +
-            "</section>"
-          : "") +
+        stat(t.researched, "businesses researched by the team", "businesses") +
+        stat(t.sent, "emails sent (approved by a person)", "reports") +
+        stat(d.new_replies, "your new replies waiting", "replies") +
+        stat(d.followups_due, "your follow-ups due", "replies") +
+        stat(connected.length + " / 10", "your connected Gmails", "gmails") +
+        (isOwner() ? stat(d.pending_team, "people waiting for your approval", "team") : "") +
       "</div>" +
       '<section class="card"><h2>How Resultora works</h2>' +
-      "<p>Pick a niche &rarr; find businesses in that niche &rarr; research each business &rarr; " +
-      "the niche AI writes a unique message from that business's own problem &rarr; you approve it &rarr; " +
-      "follow-ups and replies warm up the lead.</p>" +
-      '<p class="muted">Conversation comes first, never a sales pitch. A person approves every email and every reply.</p></section>';
+      "<p>Pick a niche &rarr; find businesses &rarr; research each one &rarr; " +
+      "the niche AI writes a unique message from that business's own problem &rarr; " +
+      "you approve it and choose which Gmail sends it &rarr; follow-ups at 3, 7 and 14 days " +
+      "and reply answers each need your approval too.</p>" +
+      '<p class="muted">Conversation comes first, never a sales pitch. Nothing is ever sent without a person approving it.</p></section>';
   }
 
   function pageStartHere() {
     var connected = state.gmails.filter(function (g) { return g.status === "connected"; });
     var tested = connected.some(function (g) { return !!g.last_test_at; });
+    var replyReading = connected.some(function (g) { return g.reply_reading; });
+    var d = state.dashboard || { totals: {} };
     var steps = [
-      ["Connect a Gmail", "Connect one of your own Gmails. Only you can see or use it. You can connect up to 10.",
-       connected.length ? ["Done", "green"] : ["Do this now", "amber"]],
-      ["Send yourself a test email", "Resultora sends a test email from your Gmail to that same Gmail, so you can see it works.",
-       tested ? ["Done", "green"] : connected.length ? ["Do this now", "amber"] : ["After step 1", ""]],
-      ["Reply to it", "Reply to the test email from your inbox.", ["Coming soon", ""]],
-      ["See the reply in Resultora", "Your reply appears here, and the AI drafts an answer for your approval.", ["Coming soon", ""]],
-      ["Start outreach", "Pick a niche and city on the Businesses page, check each draft, tick still open / independent / right person, and approve. Sending comes in the next step.",
-       state.businesses.length ? ["Done", "green"] : ["Do this now", "amber"]],
+      ["Connect a Gmail", "Connect one of your own Gmails. Only you can see or use it. Up to 10. Normal connect is send-only.",
+       connected.length ? ["Done", "green"] : ["Do this now", "amber"], "gmails"],
+      ["Send yourself a test email", "Resultora sends a test from your Gmail to that same Gmail.",
+       tested ? ["Done", "green"] : connected.length ? ["Do this now", "amber"] : ["After step 1", ""], "gmails"],
+      ["Enable reply reading (your choice)", "On Gmail accounts, tap Enable reply reading for one Gmail and reconnect it. Google will warn the app is not verified yet — only continue for resultora.christfame.workers.dev. Resultora then only opens replies to emails it sent.",
+       replyReading ? ["Done", "green"] : ["Your choice", ""], "gmails"],
+      ["Research businesses", "Pick a niche and city on Businesses. Check each draft, tick still open / independent / right person, and approve.",
+       state.businesses.length ? ["Done", "green"] : ["Do this now", "amber"], "businesses"],
+      ["Send and follow up", "Choose which Gmail sends each approved message. Follow-ups at 3, 7 and 14 days and every reply answer need your approval before sending.",
+       (d.totals && d.totals.sent) ? ["Done", "green"] : ["After approval", ""], "replies"],
     ];
     return "<h1>Start here</h1>" +
       '<p class="muted">Five small steps. Do them in order.</p>' +
-      steps.map(function (s, i) {
+      steps.map(function (step, i) {
         return '<section class="card"><div class="row" style="border:0;padding:0">' +
           '<span class="step-num">' + (i + 1) + "</span>" +
-          '<div style="flex:1;min-width:220px"><h3>' + esc(s[0]) + "</h3>" +
-          '<p class="muted">' + esc(s[1]) + "</p>" +
-          (i < 2 && s[2][0] !== "Done"
-            ? '<div class="btn-row"><button class="btn small-btn" data-action="nav" data-page="gmails">Open Gmail accounts</button></div>'
-            : i === 4 && s[2][0] !== "Done"
-              ? '<div class="btn-row"><button class="btn small-btn" data-action="nav" data-page="businesses">Open Businesses</button></div>'
-              : "") +
+          '<div style="flex:1;min-width:220px"><h3>' + esc(step[0]) + "</h3>" +
+          '<p class="muted">' + esc(step[1]) + "</p>" +
+          (step[2][0] !== "Done"
+            ? '<div class="btn-row"><button class="btn small-btn" data-action="nav" data-page="' + step[3] + '">Open</button></div>' : "") +
           "</div>" +
-          '<span class="badge ' + s[2][1] + '">' + esc(s[2][0]) + "</span>" +
+          '<span class="badge ' + step[2][1] + '">' + esc(step[2][0]) + "</span>" +
           "</div></section>";
       }).join("");
   }
@@ -358,10 +383,14 @@
         "<strong>" + esc(g.email) + "</strong><br>" +
         '<span class="badge' + (isConnected ? " green" : "") + '">' +
           esc(g.status.replace("_", " ")) + "</span> " +
-        '<span class="badge">sent today ' + (g.sent_today || 0) + " / " + g.daily_limit + "</span> " +
+        '<span class="badge">sent today ' + (g.sent_today || 0) + " / " +
+          (g.effective_limit || g.daily_limit) + " today</span> " +
         (g.warmup_enabled
-          ? '<span class="badge amber">warm-up day ' + g.warmup_day + " of 21</span>"
-          : '<span class="badge">no warm-up</span>') +
+          ? '<span class="badge amber">' + esc(g.warmup_label || ("warm-up day " + g.warmup_day + " of 21")) + "</span>"
+          : '<span class="badge">no warm-up</span>') + " " +
+        (g.reply_reading
+          ? '<span class="badge green">reply reading on</span>'
+          : '<span class="badge">send-only</span>') +
         (details.length
           ? '<br><span class="muted small">' + esc(details.join(" · ")) + "</span>" : "") +
         (isConnected
@@ -370,11 +399,21 @@
               (busy || paused ? " disabled" : "") + ">" +
               (busy ? "Sending…" : "Send test to myself") + "</button>" +
             '<button class="btn small-btn danger" data-action="gmail-disconnect" data-id="' + g.id + '"' +
-              (busy ? " disabled" : "") + ">Disconnect</button></div>"
+              (busy ? " disabled" : "") + ">Disconnect</button>" +
+            (g.reply_reading ? "" :
+              '<a class="btn small-btn secondary" href="/api/gmail/connect?mode=readonly&gmail_id=' +
+              encodeURIComponent(g.id) + '">Enable reply reading</a>') +
+            "</div>"
           : "") +
         '</div><div><label class="small" for="limit-' + g.id + '">Daily limit</label>' +
         '<select id="limit-' + g.id + '" data-gmail-limit="' + g.id + '">' +
-        limitOptions + "</select></div></div>";
+        limitOptions + "</select>" +
+        '<label class="check-row"><input type="checkbox" data-gmail-warmup="' + g.id + '"' +
+          (g.warmup_enabled ? " checked" : "") + "> Warm-up (5 a day, growing over 21 days)</label>" +
+        '<label class="small" for="warmday-' + g.id + '">Warm-up day</label>' +
+        '<input id="warmday-' + g.id + '" type="number" min="0" max="21" value="' +
+          (g.warmup_day || 0) + '" data-gmail-warmday="' + g.id + '">' +
+        "</div></div>";
     }).join("");
 
     var connectBlock;
@@ -418,7 +457,13 @@
       '<p class="muted small">When you start outreach, you will choose which Gmail sends it. ' +
       'See the <a href="/privacy">privacy policy</a> for what Resultora collects and why.</p>' +
       '<p class="muted small">“Send test to myself” sends one email from that Gmail to that same Gmail only. ' +
-      "It works even while Real sending is Off, and no business receives anything.</p></section>";
+      "It works even while Real sending is Off, and no business receives anything.</p>" +
+      '<div class="notice warn" role="status"><strong>Reply reading is your choice:</strong> ' +
+      "normal connect is <strong>send-only</strong>. Tapping <strong>Enable reply reading</strong> " +
+      "reconnects that one Gmail and asks Google for permission to read mail, because replies " +
+      "cannot be shown without it. Google may show the unverified-app warning again. " +
+      "Resultora only opens replies in threads it sent — never your other email. " +
+      "Disconnecting removes the permission.</div></section>";
   }
 
   function memberRow(m, ownerActions) {
@@ -438,6 +483,7 @@
         '<button class="btn small-btn danger" data-action="remove" data-id="' + m.id + '">Remove</button></div>';
     } else if (ownerActions && m.status === "approved" && m.role !== "owner") {
       actions = '<div class="btn-row">' +
+        '<button class="btn small-btn secondary" data-action="reset-password" data-id="' + m.id + '">Set temporary password</button>' +
         '<button class="btn small-btn danger" data-action="reject" data-id="' + m.id + '">Remove access</button></div>';
     }
     return '<div class="row"><div style="min-width:220px;flex:1">' +
@@ -472,26 +518,59 @@
       "</section>" +
       '<section class="card"><h2>Do-not-contact list</h2>' +
       '<p class="muted">When a business says stop, it is blocked for the whole team, for good. ' +
-      "The list itself is already protected on the server; it will fill up when outreach starts.</p></section>";
+      "Stops are added automatically when a business replies “no thanks”, and nobody can remove them.</p>" +
+      '<div class="btn-row"><button class="btn small-btn secondary" data-action="nav" data-page="reports">See stop count in Reports</button></div></section>';
     return html;
   }
 
   function pageSettings() {
     var s = state.settings || {};
-    return "<h1>Settings</h1>" +
+    var services = (s.services || []).map(function (x) {
+      return '<span class="badge">' + esc(x) + "</span> ";
+    }).join("");
+    var lessons = state.lessons.map(function (l) {
+      return '<div class="row"><div style="flex:1;min-width:220px">' +
+        (l.active ? "" : '<span class="badge red">undone</span> ') + esc(l.lesson) + "</div>" +
+        (isOwner()
+          ? '<button class="btn small-btn secondary" data-action="' +
+            (l.active ? "lesson-undo" : "lesson-restore") + '" data-id="' + l.id + '">' +
+            (l.active ? "Undo" : "Restore") + "</button>" : "") + "</div>";
+    }).join("");
+    var sessions = state.sessions.map(function (x) {
+      return '<div class="row"><div style="flex:1">Logged in ' + esc(gmailDate(x.created_at)) +
+        (x.current ? ' <span class="badge green">this device</span>' : "") +
+        '<br><span class="muted small">Expires ' + esc(gmailDate(x.expires_at)) + "</span></div></div>";
+    }).join("");
+    return "<h1>Settings</h1>" + statusBadges() +
       '<section class="card"><h2>Your account</h2>' +
       '<form id="name-form"><label for="my-name">Your name</label>' +
       '<input id="my-name" name="name" value="' + esc(state.profile.name) + '" required>' +
       '<p class="muted small">Email: ' + esc(state.profile.email) +
       " &middot; Role: " + esc(state.profile.role) + "</p>" +
-      '<button class="btn" type="submit">Save name</button></form></section>' +
+      '<button class="btn" type="submit">Save name</button></form>' +
+      '<form id="password-form"><h3>Change password</h3>' +
+      '<label for="current-password">Current password</label>' +
+      '<input id="current-password" name="current_password" type="password" autocomplete="current-password" required>' +
+      '<label for="new-password">New password</label>' +
+      '<input id="new-password" name="new_password" type="password" autocomplete="new-password" required>' +
+      '<button class="btn secondary" type="submit">Change password</button></form>' +
+      "<h3>Your logins</h3>" + (sessions || '<p class="muted">No other logins.</p>') +
+      '<div class="btn-row"><button class="btn small-btn secondary" data-action="logout-everywhere">Sign out everywhere else</button></div></section>' +
       '<section class="card"><h2>Business details</h2>' +
       "<p><strong>" + esc(s.business_name || "Resultora") + "</strong></p>" +
-      '<p class="muted">' + esc(s.business_address || "No business address saved yet.") + "</p>" +
+      '<p class="muted">' + esc(s.business_address || "No business address saved yet — sending is blocked until the owner adds the real address.") + "</p>" +
       '<p class="muted small">The business name and real address go at the end of every email. ' +
       (isOwner() ? "You can change them on My page." : "Only the owner can change them.") + "</p></section>" +
-      '<section class="card"><h2>Coming in later steps</h2>' +
-      '<p class="muted">The AI\'s approved answers, the services list, and real proof will live here.</p></section>';
+      '<section class="card"><h2>Services we can offer</h2><p>' + services + "</p>" +
+      '<p class="muted small">If a business asks for something else, a person takes over — the AI never invents a service, price or promise.</p></section>' +
+      '<section class="card"><h2>AI lessons (owner-approved)</h2>' +
+      '<p class="muted">Lessons the owner approved. The AI follows active lessons in new drafts. Every lesson can be undone.</p>' +
+      (lessons || '<p class="muted">No lessons yet.</p>') +
+      (isOwner()
+        ? '<form id="lesson-form"><label for="lesson-text">New lesson</label>' +
+          '<input id="lesson-text" name="lesson" placeholder="e.g. Always ask about weekend bookings for restaurants" required>' +
+          '<button class="btn" type="submit">Approve lesson</button></form>'
+        : "") + "</section>";
   }
 
   function switchHtml(id, label, help, checked) {
@@ -506,16 +585,27 @@
     var s = state.settings || { real_sending: false, paused: false };
     var counts = { approved: 0, pending: 0, rejected: 0 };
     state.team.forEach(function (m) { counts[m.status] = (counts[m.status] || 0) + 1; });
-
+    var d = state.dashboard || { totals: {} };
+    var t = d.totals || {};
+    var openFeedback = state.feedback.filter(function (f) { return f.status === "open"; }).length;
     return "<h1>My page</h1>" +
       '<p class="muted">Owner only. These switches are saved on the server and apply to the whole team.</p>' +
+      '<div class="grid">' +
+      '<section class="card"><div class="stat">' + (t.sent || 0) + '</div><p class="muted">emails sent</p></section>' +
+      '<section class="card"><div class="stat">' + (t.replies || 0) + '</div><p class="muted">replies</p></section>' +
+      '<section class="card"><div class="stat">' + (t.interested || 0) + '</div><p class="muted">interested</p></section>' +
+      '<section class="card"><div class="stat">' + counts.pending + '</div><p class="muted">waiting for approval</p>' +
+      (counts.pending ? '<div class="btn-row"><button class="btn small-btn" data-action="nav" data-page="team">Review</button></div>' : "") + "</section>" +
+      '<section class="card"><div class="stat">' + openFeedback + '</div><p class="muted">open feedback</p>' +
+      '<div class="btn-row"><button class="btn small-btn" data-action="nav" data-page="feedback">Open Feedback</button></div></section>' +
+      "</div>" +
       '<section class="card">' +
         switchHtml("real-sending", "Real sending: " + (s.real_sending ? "On" : "Off"),
-          "Off means no real email can go to a business. Sending is not built yet, so even On sends nothing in this step — but the switch will stay as you leave it.",
+          "On means approved messages can be sent when a person taps Send. Off blocks every real email to a business. Nothing is ever auto-sent.",
           !!s.real_sending) +
         "<hr style='border-color:var(--border)'>" +
         switchHtml("paused", "Pause everyone",
-          "Stops all outreach for the whole team until you turn it off.",
+          "Stops all sending for the whole team (even test emails) until you turn it off.",
           !!s.paused) +
       "</section>" +
       '<section class="card"><h2>Business name and address</h2>' +
@@ -523,21 +613,20 @@
       '<label for="business-name">Business name</label>' +
       '<input id="business-name" name="business_name" value="' + esc(s.business_name || "") + '" required>' +
       '<label for="business-address">Real business address</label>' +
-      '<input id="business-address" name="business_address" value="' + esc(s.business_address || "") + '" placeholder="Street, city, country">' +
-      '<p class="muted small">These go at the end of every email, with the opt-out line.</p>' +
+      '<input id="business-address" name="business_address" value="' + esc(s.business_address || "") + '" placeholder="Street, city, country" required>' +
+      '<p class="muted small">Required before sending. These go at the end of every email, with the opt-out line.</p>' +
       '<button class="btn" type="submit">Save</button></form></section>' +
-      '<section class="card"><h2>Team numbers</h2>' +
-      '<div class="grid">' +
+      '<section class="card"><h2>Team numbers</h2><div class="grid">' +
       '<div><div class="stat">' + counts.approved + '</div><p class="muted">approved</p></div>' +
       '<div><div class="stat">' + counts.pending + '</div><p class="muted">waiting</p></div>' +
       '<div><div class="stat">' + counts.rejected + '</div><p class="muted">rejected</p></div>' +
       "</div>" +
-      '<p class="muted small">Each member\'s sent / reply numbers and all feedback will appear here in later steps.</p></section>';
+      '<div class="btn-row"><button class="btn small-btn" data-action="nav" data-page="reports">Open Reports</button></div></section>';
   }
 
 
   // ----------------------------------------------------------
-  // Step 4: Businesses (research + approval queue) and Ideas
+  // Businesses (research + approval + sending) and Ideas
   // ----------------------------------------------------------
 
   function nicheOptions(selected) {
@@ -576,6 +665,22 @@
       "</section>";
   }
 
+  function gmailPickerHtml(id, selectedId) {
+    var connected = state.gmails.filter(function (g) { return g.status === "connected"; });
+    if (!connected.length) {
+      return '<p class="muted">Connect a Gmail first on the Gmail accounts page, then you can send.</p>';
+    }
+    var options = connected.map(function (g) {
+      return '<option value="' + g.id + '"' + (selectedId === g.id ? " selected" : "") + ">" +
+        esc(g.email) + " — sent today " + (g.sent_today || 0) + " / " +
+        (g.effective_limit || g.daily_limit) +
+        (g.warmup_enabled ? " · " + esc(g.warmup_label || "warm-up") : " · no warm-up") +
+        "</option>";
+    }).join("");
+    return '<label for="' + id + '">Send from this Gmail</label>' +
+      '<select id="' + id + '">' + options + "</select>";
+  }
+
   function businessCard(b) {
     var labelBadge = b.label === "True detail"
       ? '<span class="badge green">True detail</span>'
@@ -583,8 +688,10 @@
     var draft = b.draft;
     var draftHtml = "";
     if (draft && draft.mine) {
-      var statusBadge = draft.status === "approved"
-        ? '<span class="badge green">Ready to send (sending step next)</span>'
+      var statusBadge = b.status === "contacted"
+        ? '<span class="badge green">Sent — follow-ups set for 3, 7 and 14 days</span>'
+        : draft.status === "approved"
+        ? '<span class="badge green">Approved — ready to send</span>'
         : draft.status === "rejected"
           ? '<span class="badge red">Rejected</span>'
           : '<span class="badge">Draft — needs your approval</span>';
@@ -607,8 +714,16 @@
         '<button class="btn small-btn" data-action="draft-approve" data-id="' + draft.id + '">Approve</button>' +
         '<button class="btn small-btn danger" data-action="draft-reject" data-id="' + draft.id + '">Reject</button>' +
         "</div>" +
-        '<p class="muted small">Approving does not send anything yet. ' +
-        "Approved messages wait for the sending step.</p>";
+        (draft.idea_test ? '<p><span class="badge amber">Newer-idea test (about 1 in 5)</span></p>' : "") +
+        (draft.status === "approved" && b.status !== "contacted" && b.email
+          ? gmailPickerHtml("send-gmail-" + draft.id) +
+            '<div class="btn-row"><button class="btn" data-action="draft-send" data-id="' + draft.id +
+            '" data-business="' + esc(b.name) + '" data-email="' + esc(b.email) + '">Send this email</button></div>' +
+            '<p class="muted small">You will see the exact recipient, subject and message to confirm first. ' +
+            "Real sending must be On and Pause off. Daily and warm-up limits are checked on the server.</p>"
+          : draft.status === "approved" && !b.email
+            ? '<p class="muted">Approved, but no public email was found, so this cannot be sent. We never guess an email.</p>'
+            : '<p class="muted small">Approving does not send anything. After approval, choose your Gmail and tap Send.</p>');
     } else if (draft) {
       draftHtml = '<hr style="border-color:var(--border)">' +
         '<p class="muted">Draft held by ' + esc(draft.owner_name || "a team member") +
@@ -679,7 +794,7 @@
     return "<h1>Businesses</h1>" +
       '<p class="muted">Pick a niche and a city. Resultora finds real businesses, ' +
       "checks each one's own website, proves one real problem where it can, and writes " +
-      "a unique draft for your approval. Nothing is sent in this step.</p>" +
+      "a unique draft for your approval. Nothing is sent until you approve it, choose your Gmail, and tap Send.</p>" +
       '<div class="notice warn" role="status"><strong>Where businesses come from:</strong> ' +
       "free open data from <strong>OpenStreetMap</strong> for now. Overture Maps is the next " +
       "pipeline step. We never copy lists from Google Maps, Yelp, LinkedIn or Facebook, " +
@@ -719,32 +834,282 @@
   function pageIdeas() {
     var data = state.ideasData || { ideas: [], niche_count: 53 };
     var cards = data.ideas.map(function (idea) {
+      var canEdit = isOwner() || idea.created_by === state.profile.id;
       return '<section class="card">' +
         "<h2>" + esc(idea.title) + "</h2>" +
-        '<p><span class="badge amber">Still testing</span> ' +
+        '<p><span class="badge amber">' + esc(idea.status) + '</span> ' +
         '<span class="badge">' +
-        (idea.niches === "booking"
-          ? "Niches where booking matters"
-          : "All " + data.niche_count + " niches") + "</span></p>" +
+        (idea.niches === "booking" ? "Niches where booking matters"
+          : idea.niches === "all" ? "All " + data.niche_count + " niches"
+          : esc(idea.niches)) + "</span> " +
+        (idea.active ? '<span class="badge green">on</span>' : '<span class="badge red">off</span>') +
+        (idea.is_custom ? ' <span class="badge">team idea</span>' : "") + "</p>" +
         "<p><strong>Sign to look for:</strong> " + esc(idea.sign) + "</p>" +
         "<p><strong>What it may cost them:</strong> " + esc(idea.cost) + "</p>" +
         "<p><strong>Service that helps:</strong> " + esc(idea.service) + "</p>" +
         "<p><strong>One first question:</strong> " + esc(idea.question) + "</p>" +
+        (canEdit
+          ? '<form class="idea-edit-form" data-id="' + idea.id + '">' +
+            '<label>Title<input name="title" value="' + esc(idea.title) + '" required></label>' +
+            '<label>Sign to look for<input name="sign" value="' + esc(idea.sign) + '"></label>' +
+            '<label>What it may cost them<input name="cost" value="' + esc(idea.cost) + '"></label>' +
+            '<label>Service that helps<input name="service" value="' + esc(idea.service) + '"></label>' +
+            '<label>One first question<input name="question" value="' + esc(idea.question) + '"></label>' +
+            '<div class="btn-row"><button class="btn small-btn" type="submit">Save idea</button>' +
+            '<button class="btn small-btn secondary" type="button" data-action="idea-toggle" data-id="' + idea.id +
+            '" data-active="' + (idea.active ? "0" : "1") + '">' +
+            (idea.active ? "Switch off" : "Switch on") + "</button></div></form>"
+          : "") +
         "</section>";
     }).join("");
     return "<h1>Ideas library</h1>" +
       '<p class="muted">One idea per business. A proven problem (“True detail”) always ' +
-      "comes before a general question. Every idea is <strong>Still testing</strong> until " +
-      "about 300 real emails show which ideas get interested replies.</p>" + cards;
+      "comes before a general question. Ideas are <strong>Still testing</strong> until " +
+      "about 300 real emails show which ideas get interested replies; after that, " +
+      "ideas with more interested replies score higher. About 1 business in 5 gets a " +
+      "newer-idea test draft.</p>" +
+      '<section class="card"><h2>Add a team idea</h2>' +
+      '<form id="idea-form">' +
+      '<label for="idea-title">Title</label><input id="idea-title" name="title" required placeholder="e.g. No online menu">' +
+      '<label for="idea-sign">Sign to look for</label><input id="idea-sign" name="sign">' +
+      '<label for="idea-cost">What it may cost them</label><input id="idea-cost" name="cost">' +
+      '<label for="idea-service">Service that helps</label><input id="idea-service" name="service">' +
+      '<label for="idea-question">One first question</label><input id="idea-question" name="question">' +
+      '<button class="btn" type="submit">Add idea</button></form></section>' + cards;
   }
 
-  function pageSoon(id) {
-    var page = PAGES.filter(function (p) { return p.id === id; })[0];
-    return "<h1>" + esc(page ? page.label : "Coming soon") + "</h1>" +
-      '<section class="card"><span class="badge amber">Coming in a later step</span>' +
-      "<p style='margin-top:14px'>" + esc(SOON_TEXT[id] || "") + "</p>" +
-      '<p class="muted">Accounts come first, so the team can log in safely before any outreach exists.</p></section>';
+  var INTENT_LABELS = {
+    interested: "Interested", question: "Asks a question", price: "Asks price",
+    free_check: "Asks if free", robot: "Asks if robot", where: "Asks where we are",
+    real: "Asks if real", not_now: "Not now", wrong_person: "Wrong person",
+    already_has_someone: "Already has someone", wants_call: "Wants a call",
+    no_calls: "No calls", stop: "Stop / clear no",
+    angry_legal_sad: "Angry, legal or sad — person needed",
+    auto_reply: "Automatic reply", unsure: "Unsure — person needed",
+  };
+
+  function pageReplies() {
+    var followCards = state.followUps.map(function (f) {
+      var due = f.status === "due" || f.status === "approved";
+      return '<section class="card"><h3>Follow-up after ' + f.stage + " days — " +
+        esc(f.business_name) + "</h3>" +
+        '<p><span class="badge' + (due ? " amber" : "") + '">' + esc(f.status) + "</span> " +
+        '<span class="badge">due ' + esc(gmailDate(f.due_at)) + "</span> " +
+        '<span class="badge">' + esc(f.niche || "") + "</span></p>" +
+        '<p class="muted">To: ' + esc(f.business_email) + "</p>" +
+        (due
+          ? '<label for="fu-subject-' + f.id + '">Subject</label>' +
+            '<input id="fu-subject-' + f.id + '" value="' + esc(f.subject) + '">' +
+            '<label for="fu-body-' + f.id + '">Message (you can edit it)</label>' +
+            '<textarea id="fu-body-' + f.id + '" rows="8">' + esc(f.body) + "</textarea>" +
+            '<div class="btn-row">' +
+            '<button class="btn small-btn secondary" data-action="followup-save" data-id="' + f.id + '">Save</button>' +
+            '<button class="btn small-btn" data-action="followup-approve" data-id="' + f.id + '">Approve</button>' +
+            '<button class="btn small-btn danger" data-action="followup-reject" data-id="' + f.id + '">Reject</button></div>' +
+            (f.status === "approved"
+              ? gmailPickerHtml("fu-gmail-" + f.id, f.gmail_account_id) +
+                '<div class="btn-row"><button class="btn" data-action="followup-send" data-id="' + f.id +
+                '" data-business="' + esc(f.business_name) + '" data-email="' + esc(f.business_email) +
+                '">Send follow-up</button></div>'
+              : '<p class="muted small">Approve first, then choose your Gmail and tap Send. Nothing is auto-sent.</p>')
+          : '<p class="muted">This follow-up draft will be prepared when it is due. ' +
+            "Any real reply or stop cancels it.</p>") +
+        "</section>";
+    }).join("");
+    var replyCards = state.replies.map(function (r) {
+      var canAnswer = ["new", "approved", "needs_person"].indexOf(r.status) !== -1;
+      return '<section class="card"><h3>' + esc(r.business_name) + "</h3>" +
+        '<p><span class="badge' + (r.intent === "interested" ? " green" : r.needs_person ? " red" : " amber") + '">' +
+        esc(INTENT_LABELS[r.intent] || r.intent) + '</span> ' +
+        '<span class="badge">' + esc(r.status.replace(/_/g, " ")) + "</span> " +
+        '<span class="badge">' + esc(r.niche || "") + "</span></p>" +
+        '<p class="muted">From ' + esc(r.from_email) + " · " + esc(gmailDate(r.received_at)) + "</p>" +
+        '<div class="notice" role="status"><strong>Their reply:</strong><br>' +
+        esc(r.body).replace(/\n/g, "<br>") + "</div>" +
+        (r.intent === "stop"
+          ? '<p class="muted"><strong>No answer will be sent.</strong> This business is now blocked for the whole team, for good.</p>'
+          : r.intent === "auto_reply"
+            ? '<p class="muted">Automatic reply. Resultora waits — no answer is sent.</p>'
+            : canAnswer
+              ? (r.needs_person
+                  ? '<p class="muted"><strong>A person must write this answer.</strong> The AI wrote nothing. ' +
+                    "Write your answer below, save, approve, then send.</p>" : "") +
+                '<label for="reply-subject-' + r.id + '">Subject</label>' +
+                '<input id="reply-subject-' + r.id + '" value="' + esc(r.draft_subject) + '">' +
+                '<label for="reply-body-' + r.id + '">Your answer (you can edit it)</label>' +
+                '<textarea id="reply-body-' + r.id + '" rows="8">' + esc(r.draft_body) + "</textarea>" +
+                '<div class="btn-row">' +
+                '<button class="btn small-btn secondary" data-action="reply-save" data-id="' + r.id + '">Save answer</button>' +
+                '<button class="btn small-btn" data-action="reply-approve" data-id="' + r.id + '">Approve</button>' +
+                '<button class="btn small-btn danger" data-action="reply-reject" data-id="' + r.id + '">Reject</button></div>' +
+                (r.status === "approved"
+                  ? gmailPickerHtml("reply-gmail-" + r.id, r.gmail_account_id) +
+                    '<div class="btn-row"><button class="btn" data-action="reply-send" data-id="' + r.id +
+                    '" data-business="' + esc(r.business_name) + '" data-email="' + esc(r.from_email) +
+                    '">Send answer</button></div>'
+                  : '<p class="muted small">Approve first, then send. Nothing is auto-sent.</p>')
+              : '<p class="muted">Status: ' + esc(r.status) + ".</p>") +
+        "</section>";
+    }).join("");
+    var replyReading = state.gmails.some(function (g) { return g.reply_reading; });
+    return "<h1>Replies</h1>" +
+      '<p class="muted">Replies to emails Resultora sent. The AI drafts an answer; ' +
+      "you approve, edit or reject it before anything is sent back. " +
+      "Checking happens every 5 minutes for Gmails with reply reading on, or tap Check now.</p>" +
+      (replyReading ? "" :
+        '<div class="notice warn" role="status">No Gmail has reply reading on yet. ' +
+        "Normal connect is send-only. Go to <strong>Gmail accounts</strong> and tap " +
+        "<strong>Enable reply reading</strong> for one Gmail if you want replies to appear here.</div>") +
+      '<div class="btn-row"><button class="btn" data-action="check-replies">Check now</button></div>' +
+      "<h2>Replies (" + state.replies.length + ")</h2>" +
+      (replyCards || '<section class="card"><p class="muted">No replies yet.</p></section>') +
+      "<h2>Follow-ups (" + state.followUps.length + ")</h2>" +
+      '<p class="muted">Due after 3, 7 and 14 days. Any real reply or stop cancels them. ' +
+      "Each follow-up needs your approval before sending.</p>" +
+      (followCards || '<section class="card"><p class="muted">No follow-ups waiting.</p></section>');
   }
+
+  function pageReports() {
+    var r = state.reports || { totals: {}, mine: {}, members: [], niches: [], ideas: [], intents: [] };
+    var t = r.totals || {};
+    function stat(n, label) {
+      return '<section class="card"><div class="stat">' + (n || 0) +
+        '</div><p class="muted">' + label + "</p></section>";
+    }
+    function table(headers, rows) {
+      return '<div style="overflow-x:auto"><table class="report-table"><thead><tr>' +
+        headers.map(function (h) { return "<th>" + esc(h) + "</th>"; }).join("") +
+        "</tr></thead><tbody>" + rows + "</tbody></table></div>";
+    }
+    var memberRows = (r.members || []).map(function (m) {
+      return "<tr><td>" + esc(m.name) + "</td><td>" + m.researched + "</td><td>" +
+        m.approved + "</td><td>" + m.sent + "</td><td>" + m.replies +
+        "</td><td>" + m.interested + "</td></tr>";
+    }).join("");
+    var nicheRows = (r.niches || []).map(function (n) {
+      return "<tr><td>" + esc(n.niche) + "</td><td>" + n.researched + "</td><td>" +
+        n.sent + "</td><td>" + n.replies + "</td><td>" + n.interested + "</td></tr>";
+    }).join("");
+    var ideaRows = (r.ideas || []).map(function (i) {
+      return "<tr><td>" + esc(i.title) + "</td><td>" + esc(i.status) + "</td><td>" +
+        i.sent + "</td><td>" + i.interested + "</td><td>" +
+        (i.score_boost ? "+" + i.score_boost : "—") + "</td></tr>";
+    }).join("");
+    var intentRows = (r.intents || []).map(function (i) {
+      return "<tr><td>" + esc(INTENT_LABELS[i.intent] || i.intent) +
+        "</td><td>" + i.n + "</td></tr>";
+    }).join("");
+    return "<h1>Reports</h1>" +
+      '<p class="muted">' + esc(r.testing_note || "") +
+      " Counts only — nobody sees another member's Gmails here.</p>" +
+      '<div class="grid">' +
+        stat(t.researched, "researched") + stat(t.true_detail, "True detail") +
+        stat(t.general, "General") + stat(t.drafts_approved, "drafts approved") +
+        stat(t.sent, "emails sent") + stat(t.followups_due, "follow-ups due") +
+        stat(t.followups_sent, "follow-ups sent") + stat(t.replies, "replies") +
+        stat(t.interested, "interested") + stat(t.stops, "stop-list entries") +
+      "</div>" +
+      '<section class="card"><h2>By team member</h2>' +
+      (memberRows ? table(["Person", "Researched", "Approved", "Sent", "Replies", "Interested"], memberRows)
+                  : '<p class="muted">No numbers yet.</p>') + "</section>" +
+      '<section class="card"><h2>By niche</h2>' +
+      (nicheRows ? table(["Niche", "Researched", "Sent", "Replies", "Interested"], nicheRows)
+                 : '<p class="muted">Research a niche first.</p>') + "</section>" +
+      '<section class="card"><h2>By idea</h2>' +
+      table(["Idea", "Status", "Sent", "Interested", "Score boost"], ideaRows) + "</section>" +
+      '<section class="card"><h2>Replies by type</h2>' +
+      (intentRows ? table(["Type", "Count"], intentRows)
+                  : '<p class="muted">No replies yet.</p>') + "</section>";
+  }
+
+  function pageFreeCheck() {
+    var fc = state.freeCheck;
+    return "<h1>Free check</h1>" +
+      '<p class="muted">Enter one business website. Resultora runs the same website ' +
+      "checks and makes a simple one-page report. A person reviews it before it goes out. " +
+      "The check is free and we won't bill for it.</p>" +
+      '<section class="card"><form id="freecheck-form">' +
+      '<label for="fc-name">Business name</label>' +
+      '<input id="fc-name" name="name" placeholder="e.g. Alpha Eats">' +
+      '<label for="fc-url">Website</label>' +
+      '<input id="fc-url" name="url" required placeholder="e.g. alpha.example">' +
+      '<label for="fc-city">City</label>' +
+      '<input id="fc-city" name="city" placeholder="e.g. Leeds">' +
+      '<button class="btn" type="submit">Run free check</button></form></section>' +
+      (fc
+        ? '<section class="card" id="freecheck-report"><h2>Free check for ' + esc(fc.name) + "</h2>" +
+          '<p class="muted">' + esc(fc.url) + " · checked " + esc(gmailDate(fc.checked_at)) +
+          " · website " + (fc.website_opens ? "opens" : "does not open") + "</p>" +
+          fc.findings.map(function (f) {
+            return "<h3>" + esc(f.title) + "</h3><p>" + esc(f.proof) + "</p>" +
+              '<p class="muted">What it may cost: ' + esc(f.cost) + "</p>";
+          }).join("") +
+          "<p><strong>Fix this first:</strong> " + esc(fc.fix_first) + "</p>" +
+          '<label for="fc-text">One-page report (copy or print)</label>' +
+          '<textarea id="fc-text" rows="14" readonly>' + esc(fc.report_text) + "</textarea>" +
+          '<div class="btn-row"><button class="btn small-btn" data-action="copy-freecheck">Copy report</button>' +
+          '<button class="btn small-btn secondary" data-action="print-freecheck">Print</button></div></section>'
+        : "");
+  }
+
+  function pageTestAi() {
+    var data = state.ideasData || { ideas: [] };
+    var ideaOptions = data.ideas.filter(function (i) { return i.active; })
+      .map(function (i) {
+        return '<option value="' + esc(i.id) + '">' + esc(i.title) + "</option>";
+      }).join("");
+    var result = state.testAi;
+    return "<h1>Test the AI</h1>" +
+      '<div class="notice warn" role="status"><strong>Test only.</strong> ' +
+      "Nothing here is saved and nothing is sent.</div>" +
+      '<section class="card"><form id="testai-form">' +
+      '<label for="ta-niche">Niche</label>' +
+      '<select id="ta-niche" name="niche">' + nicheOptions("Restaurants") + "</select>" +
+      '<label for="ta-business">Sample business name</label>' +
+      '<input id="ta-business" name="business_name" placeholder="e.g. Alpha Eats">' +
+      '<label for="ta-city">City</label>' +
+      '<input id="ta-city" name="city" placeholder="e.g. Leeds">' +
+      '<label for="ta-problem">Sample proven detail</label>' +
+      '<select id="ta-problem" name="problem_id">' + ideaOptions + "</select>" +
+      '<label for="ta-detail">Proof detail (optional)</label>' +
+      '<input id="ta-detail" name="detail" placeholder="What exactly was proven?">' +
+      '<label for="ta-facts">What the business does (optional)</label>' +
+      '<input id="ta-facts" name="facts" placeholder="e.g. serves fresh Nigerian food">' +
+      '<button class="btn" type="submit">Write test draft</button></form></section>' +
+      (result
+        ? '<section class="card"><h2>Test draft</h2>' +
+          '<p><span class="badge amber">Test — not saved, not sent</span> ' +
+          '<span class="badge">' + esc(result.label) + '</span> ' +
+          '<span class="badge">' + esc(result.problem_title) + "</span></p>" +
+          "<p><strong>Subject:</strong> " + esc(result.subject) + "</p>" +
+          '<div class="notice" role="status">' +
+          esc(result.body).replace(/\n/g, "<br>") + "</div></section>"
+        : "");
+  }
+
+  function pageFeedback() {
+    var rows = state.feedback.map(function (f) {
+      return '<div class="row"><div style="flex:1;min-width:220px">' +
+        '<span class="badge' + (f.status === "done" ? " green" : " amber") + '">' +
+        esc(f.status) + "</span> " + esc(f.message) +
+        '<br><span class="muted small">' + esc(f.author_name) + " · " +
+        esc(gmailDate(f.created_at)) + "</span></div>" +
+        (isOwner() && f.status === "open"
+          ? '<button class="btn small-btn" data-action="feedback-done" data-id="' + f.id + '">Mark done</button>'
+          : "") + "</div>";
+    }).join("");
+    return "<h1>Feedback</h1>" +
+      '<p class="muted">Tell the owner what you liked, what confused you, what is broken, ' +
+      "and what is missing." + (isOwner() ? " You see everyone's feedback." : " Only you and the owner see yours.") + "</p>" +
+      '<section class="card"><form id="feedback-form">' +
+      '<label for="feedback-text">Your feedback</label>' +
+      '<textarea id="feedback-text" name="message" rows="4" required></textarea>' +
+      '<button class="btn" type="submit">Send feedback</button></form></section>' +
+      '<section class="card"><h2>' + (isOwner() ? "Team feedback" : "Your feedback") +
+      " (" + state.feedback.length + ")</h2>" +
+      (rows || '<p class="muted">No feedback yet.</p>') + "</section>";
+  }
+
 
   function renderShell() {
     var body;
@@ -755,9 +1120,14 @@
       case "team": body = pageTeam(); break;
       case "businesses": body = pageBusinesses(); break;
       case "ideas": body = pageIdeas(); break;
+      case "replies": body = pageReplies(); break;
+      case "reports": body = pageReports(); break;
+      case "freecheck": body = pageFreeCheck(); break;
+      case "testai": body = pageTestAi(); break;
+      case "feedback": body = pageFeedback(); break;
       case "settings": body = pageSettings(); break;
       case "mypage": body = isOwner() ? pageMyPage() : pageDashboard(); break;
-      default: body = pageSoon(state.page);
+      default: body = pageDashboard();
     }
     app.innerHTML = '<div class="shell">' + navHtml() +
       '<main class="main">' + messageHtml() + body + "</main></div>";
@@ -767,6 +1137,7 @@
     if (!state.profile) { renderAuth(); return; }
     if (state.profile.status === "pending") { renderPending(); return; }
     if (state.profile.status === "rejected") { renderRejected(); return; }
+    if (state.profile.must_change_password) { renderMustChange(); return; }
     renderShell();
   }
 
@@ -890,6 +1261,89 @@
       return;
     }
 
+    if (form.id === "must-change-form" || form.id === "password-form") {
+      api("/api/me/password", { method: "POST", body: {
+        current_password: form.current_password.value,
+        new_password: form.new_password.value,
+      } }).then(function (data) {
+        setMessage("good", data.message || "Password changed.");
+        return refresh();
+      }).catch(function (error) { setMessage("error", friendlyError(error)); render(); });
+      return;
+    }
+    if (form.id === "freecheck-form") {
+      setMessage(null);
+      api("/api/free-check", { method: "POST", body: {
+        name: form.name.value.trim(), url: form.url.value.trim(),
+        city: form.city.value.trim(),
+      } }).then(function (data) {
+        state.freeCheck = data;
+        setMessage("good", "Free check done. Review it before sending it to anyone.");
+        render();
+      }).catch(function (error) { setMessage("error", friendlyError(error)); render(); });
+      return;
+    }
+    if (form.id === "testai-form") {
+      api("/api/test-ai", { method: "POST", body: {
+        niche: form.niche.value === "__own__" ? "Your own niche" : form.niche.value,
+        business_name: form.business_name.value.trim(),
+        city: form.city.value.trim(),
+        problem_id: form.problem_id.value,
+        detail: form.detail.value.trim(),
+        facts: form.facts.value.trim(),
+      } }).then(function (data) {
+        state.testAi = data;
+        setMessage("good", data.message);
+        render();
+      }).catch(function (error) { setMessage("error", friendlyError(error)); render(); });
+      return;
+    }
+    if (form.id === "feedback-form") {
+      api("/api/feedback", { method: "POST",
+        body: { message: form.message.value.trim() } })
+        .then(function (data) {
+          state.feedback = data.feedback || state.feedback;
+          setMessage("good", data.message);
+          render();
+        }).catch(function (error) { setMessage("error", friendlyError(error)); render(); });
+      return;
+    }
+    if (form.id === "lesson-form") {
+      api("/api/lessons", { method: "POST",
+        body: { lesson: form.lesson.value.trim() } })
+        .then(function (data) {
+          state.lessons = data.lessons || state.lessons;
+          setMessage("good", data.message);
+          render();
+        }).catch(function (error) { setMessage("error", friendlyError(error)); render(); });
+      return;
+    }
+    if (form.id === "idea-form") {
+      api("/api/ideas", { method: "POST", body: {
+        title: form.title.value.trim(), sign: form.sign.value.trim(),
+        cost: form.cost.value.trim(), service: form.service.value.trim(),
+        question: form.question.value.trim(),
+      } }).then(function (data) {
+        state.ideasData = data;
+        setMessage("good", data.message);
+        render();
+      }).catch(function (error) { setMessage("error", friendlyError(error)); render(); });
+      return;
+    }
+    if (form.classList && form.classList.contains("idea-edit-form")) {
+      api("/api/ideas/" + encodeURIComponent(form.getAttribute("data-id")), {
+        method: "PATCH", body: {
+          title: form.title.value.trim(), sign: form.sign.value.trim(),
+          cost: form.cost.value.trim(), service: form.service.value.trim(),
+          question: form.question.value.trim(),
+        } }).then(function (data) {
+          state.ideasData = data;
+          setMessage("good", data.message);
+          render();
+        }).catch(function (error) { setMessage("error", friendlyError(error)); render(); });
+      return;
+    }
+
     if (form.id === "business-form") {
       updateSettings({
         business_name: form.business_name.value.trim(),
@@ -919,6 +1373,8 @@
         state.profile = null;
         state.settings = null; state.team = []; state.gmails = [];
         state.businesses = []; state.runs = []; state.ideasData = null;
+        state.dashboard = null; state.reports = null; state.followUps = [];
+        state.replies = []; state.feedback = []; state.lessons = [];
         state.page = "dashboard";
         setMessage("good", "You are logged out.");
         render();
@@ -1009,13 +1465,135 @@
         state.businesses = data.businesses || state.businesses;
         state.runs = data.runs || state.runs;
         setMessage("good", action === "draft-approve"
-          ? (data.message || "Approved. Ready to send (sending step next).")
+          ? (data.message || "Approved. Ready to send.")
           : action === "draft-reject" ? "Draft rejected." : "Draft saved.");
         render();
       }).catch(function (error) {
         setMessage("error", friendlyError(error));
         render();
       });
+    } else if (action === "draft-send" || action === "followup-send" ||
+               action === "reply-send") {
+      var sendId = el.getAttribute("data-id");
+      var prefix = action === "draft-send" ? "send-gmail-"
+        : action === "followup-send" ? "fu-gmail-" : "reply-gmail-";
+      var subjectPrefix = action === "draft-send" ? "subject-"
+        : action === "followup-send" ? "fu-subject-" : "reply-subject-";
+      var bodyPrefix = action === "draft-send" ? "body-"
+        : action === "followup-send" ? "fu-body-" : "reply-body-";
+      var gmailSelect = document.getElementById(prefix + sendId);
+      var gmailId = gmailSelect ? gmailSelect.value : "";
+      var chosen = state.gmails.filter(function (g) { return g.id === gmailId; })[0];
+      var subjectNode = document.getElementById(subjectPrefix + sendId);
+      var bodyNode = document.getElementById(bodyPrefix + sendId);
+      if (!gmailId) {
+        setMessage("warn", "Connect a Gmail first, then choose it here.");
+        render(); return;
+      }
+      var confirmText = "Send this email now?\n\n" +
+        "From: " + (chosen ? chosen.email : gmailId) + "\n" +
+        "To: " + el.getAttribute("data-email") + " (" + el.getAttribute("data-business") + ")\n" +
+        "Subject: " + (subjectNode ? subjectNode.value : "") + "\n\n" +
+        (bodyNode ? bodyNode.value : "");
+      if (!window.confirm(confirmText)) return;
+      var sendPath = action === "draft-send"
+        ? "/api/drafts/" + encodeURIComponent(sendId) + "/send"
+        : action === "followup-send"
+          ? "/api/follow-ups/" + encodeURIComponent(sendId) + "/send"
+          : "/api/replies/" + encodeURIComponent(sendId) + "/send";
+      el.disabled = true;
+      api(sendPath, { method: "POST", body: { gmail_account_id: gmailId } })
+        .then(function (data) {
+          setMessage("good", data.message || "Sent.");
+          return refresh();
+        }).catch(function (error) {
+          setMessage("error", friendlyError(error)); render();
+        });
+    } else if (action.indexOf("followup-") === 0 || action.indexOf("reply-") === 0) {
+      var isFollow = action.indexOf("followup-") === 0;
+      var itemId = el.getAttribute("data-id");
+      var verb = action.split("-")[1];
+      if (verb === "reject" && !window.confirm("Reject this? It will not be sent.")) return;
+      var sp = isFollow ? "fu-subject-" : "reply-subject-";
+      var bp = isFollow ? "fu-body-" : "reply-body-";
+      var sNode = document.getElementById(sp + itemId);
+      var bNode = document.getElementById(bp + itemId);
+      var payload = isFollow
+        ? { subject: sNode ? sNode.value : "", body: bNode ? bNode.value : "" }
+        : { draft_subject: sNode ? sNode.value : "", draft_body: bNode ? bNode.value : "" };
+      var itemPath = (isFollow ? "/api/follow-ups/" : "/api/replies/") +
+        encodeURIComponent(itemId) +
+        (verb === "save" ? "" : "/" + verb);
+      api(itemPath, { method: verb === "save" ? "PATCH" : "POST", body: payload })
+        .then(function (data) {
+          if (data.follow_ups) state.followUps = data.follow_ups;
+          if (data.replies) state.replies = data.replies;
+          setMessage("good", data.message || "Saved.");
+          render();
+        }).catch(function (error) { setMessage("error", friendlyError(error)); render(); });
+    } else if (action === "check-replies") {
+      setMessage(null); render();
+      api("/api/replies/check", { method: "POST" })
+        .then(function (data) {
+          state.replies = data.replies || state.replies;
+          state.followUps = data.follow_ups || state.followUps;
+          state.page = "replies";
+          setMessage("good", data.message);
+          render();
+        }).catch(function (error) { setMessage("error", friendlyError(error)); render(); });
+    } else if (action === "feedback-done") {
+      api("/api/feedback/" + encodeURIComponent(el.getAttribute("data-id")) + "/done",
+          { method: "POST" })
+        .then(function (data) {
+          state.feedback = data.feedback || state.feedback;
+          setMessage("good", "Feedback marked done.");
+          render();
+        }).catch(function (error) { setMessage("error", friendlyError(error)); render(); });
+    } else if (action === "lesson-undo" || action === "lesson-restore") {
+      api("/api/lessons/" + encodeURIComponent(el.getAttribute("data-id")) + "/" +
+          (action === "lesson-undo" ? "undo" : "restore"), { method: "POST" })
+        .then(function (data) {
+          state.lessons = data.lessons || state.lessons;
+          setMessage("good", action === "lesson-undo" ? "Lesson undone." : "Lesson restored.");
+          render();
+        }).catch(function (error) { setMessage("error", friendlyError(error)); render(); });
+    } else if (action === "idea-toggle") {
+      api("/api/ideas/" + encodeURIComponent(el.getAttribute("data-id")), {
+        method: "PATCH", body: { active: el.getAttribute("data-active") === "1" } })
+        .then(function (data) {
+          state.ideasData = data;
+          setMessage("good", "Idea saved.");
+          render();
+        }).catch(function (error) { setMessage("error", friendlyError(error)); render(); });
+    } else if (action === "reset-password") {
+      var temporary = window.prompt(
+        "Write a temporary password for this person (at least 8 characters).\n" +
+        "Give it to them safely. They must change it when they log in.");
+      if (!temporary) return;
+      api("/api/team/" + encodeURIComponent(el.getAttribute("data-id")) + "/reset-password",
+          { method: "POST", body: { temporary_password: temporary } })
+        .then(function (data) {
+          setMessage("good", data.message);
+          render();
+        }).catch(function (error) { setMessage("error", friendlyError(error)); render(); });
+    } else if (action === "logout-everywhere") {
+      api("/api/me/logout-everywhere", { method: "POST" })
+        .then(function (data) {
+          setMessage("good", data.message);
+          return refresh();
+        }).catch(function (error) { setMessage("error", friendlyError(error)); render(); });
+    } else if (action === "copy-freecheck") {
+      var fcText = document.getElementById("fc-text");
+      var doneCopy = function () { setMessage("good", "Report copied."); render(); };
+      if (navigator.clipboard && navigator.clipboard.writeText && fcText) {
+        navigator.clipboard.writeText(fcText.value).then(doneCopy, function () {
+          fcText.select(); document.execCommand("copy"); doneCopy();
+        });
+      } else if (fcText) {
+        fcText.select(); document.execCommand("copy"); doneCopy();
+      }
+    } else if (action === "print-freecheck") {
+      window.print();
     } else if (action === "copy-link") {
       var input = document.getElementById("team-link");
       var done = function () { setMessage("good", "Team link copied."); render(); };
@@ -1034,8 +1612,8 @@
 
     if (el.id === "real-sending") {
       if (el.checked && !window.confirm(
-        "Turn Real sending ON?\n\nSending is not built yet, so nothing will be sent in this step. " +
-        "But the switch will stay ON when sending arrives. Only turn it on when you are ready.")) {
+        "Turn Real sending ON?\n\nApproved messages can then be sent when a person taps Send. " +
+        "Nothing is auto-sent. Only turn it on when you are ready.")) {
         el.checked = false; return;
       }
       updateSettings({ real_sending: el.checked },
@@ -1050,6 +1628,30 @@
       return;
     }
 
+    var warmId = el.getAttribute && el.getAttribute("data-gmail-warmup");
+    if (warmId) {
+      api("/api/gmail-accounts/" + encodeURIComponent(warmId), {
+          method: "PATCH", body: { warmup_enabled: !!el.checked } })
+        .then(function () {
+          setMessage("good", el.checked
+            ? "Warm-up on: 5 a day at first, growing to the daily limit over 21 days."
+            : "Warm-up off.");
+          return refresh();
+        })
+        .catch(function (error) { setMessage("error", friendlyError(error)); render(); });
+      return;
+    }
+    var warmDayId = el.getAttribute && el.getAttribute("data-gmail-warmday");
+    if (warmDayId) {
+      api("/api/gmail-accounts/" + encodeURIComponent(warmDayId), {
+          method: "PATCH", body: { warmup_day: parseInt(el.value, 10) || 0 } })
+        .then(function () {
+          setMessage("good", "Warm-up day saved.");
+          return refresh();
+        })
+        .catch(function (error) { setMessage("error", friendlyError(error)); render(); });
+      return;
+    }
     var gmailId = el.getAttribute && el.getAttribute("data-gmail-limit");
     if (gmailId) {
       api("/api/gmail-accounts/" + encodeURIComponent(gmailId), {
@@ -1074,8 +1676,11 @@
     var params = new URLSearchParams(hash.slice(hash.indexOf("?") + 1));
     var connectedEmail = params.get("connected");
     var error = params.get("error");
-    if (connectedEmail) {
-      setMessage("good", connectedEmail + " is connected. " +
+    if (connectedEmail && params.get("reply_reading")) {
+      setMessage("good", connectedEmail + " can now read replies to emails Resultora sent. " +
+        "Tap Check now on the Replies page.");
+    } else if (connectedEmail) {
+      setMessage("good", connectedEmail + " is connected (send-only). " +
         "Now send yourself a test email to check it works.");
     } else if (error) {
       var errors = {
@@ -1088,6 +1693,8 @@
         in_use: "That Gmail is already connected by someone on the team, so it cannot be connected again. " +
           "Each Gmail belongs to one person.",
         full: "You already have 10 Gmails, the maximum. Disconnect one before connecting another.",
+        wrong_gmail: "That was a different Gmail. Reply reading must be enabled for the same Gmail you tapped.",
+        no_readonly: "Google did not give reply-reading permission, so that Gmail stays send-only.",
       };
       setMessage("error", errors[error] || errors.google);
     }

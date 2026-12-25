@@ -1,6 +1,7 @@
 // ============================================================
 // Resultora — Cloudflare Worker + D1 (free plan)
-// Step 4 (accounts + Gmail connect + business research): serves
+// Complete app (accounts + Gmail + research + sending +
+// follow-ups + replies + reports): serves
 // the static app in
 // ./public and a JSON API backed by the D1 database bound as
 // env.DB. Members connect their own Gmails with Google OAuth;
@@ -19,11 +20,10 @@
 // - Each member's Gmail list is strictly their own rows, max
 //   10. The same Gmail cannot be connected by two members.
 // - The do-not-contact list is permanent: read + add only.
-// - Real sending starts OFF. The only email this app can send
-//   is a test email from a member's Gmail to that same Gmail,
-//   and Pause everyone blocks even that. Step 4 research only
-//   finds businesses and drafts messages for approval — it
-//   never sends anything to a business.
+// - Real sending starts OFF in code (owner controls it). Every
+//   email to a business needs a person's approval + Send tap,
+//   the chosen Gmail, and all server gates. Pause everyone
+//   blocks even test emails. The cron never sends.
 //
 // Passwords: PBKDF2 (WebCrypto) with a per-user salt.
 // Sessions: random token in an HttpOnly cookie; only its
@@ -57,16 +57,32 @@ const AUTH_WINDOW_MS = 15 * 60 * 1000;
 const OAUTH_STATE_MS = 10 * 60 * 1000; // Google sign-in link life
 const TEST_LIMIT = 5; // test emails per Gmail per hour
 const TEST_WINDOW_MS = 60 * 60 * 1000;
-// NOTE: gmail.readonly is deliberately NOT requested yet.
-// Reply-reading is not built, and readonly is a Google
+// Default connect is SEND-ONLY. gmail.readonly is a Google
 // "restricted" scope that can trigger a paid security
-// assessment during verification. Re-adding it later (for
-// reading replies) requires Google verification first.
+// assessment during verification, so it is requested ONLY when
+// a member explicitly taps "Enable reply reading" for one Gmail
+// and reconnects that Gmail. Existing send-only connections are
+// never silently upgraded.
 const GOOGLE_SCOPES = [
   "openid",
   "email",
   "https://www.googleapis.com/auth/gmail.send",
 ].join(" ");
+const GOOGLE_READONLY_SCOPES = GOOGLE_SCOPES +
+  " https://www.googleapis.com/auth/gmail.readonly";
+const SERVICES = [
+  "Website repair", "New website", "Website redesign", "Website updates",
+  "Social media", "Online booking", "Direct booking",
+  "Enquiry forms and follow-up", "Review collection",
+  "Urgent contact page", "Job application page", "Email list",
+  "Online shop", "Online listings", "Online giving page",
+  "Quote follow-up", "Repair quoting", "Repair and retest follow-up",
+  "Applicant follow-up", "Missed-call text back",
+  "Google Business Profile", "Google and Trustpilot reviews",
+  "AI video and short social videos", "Booking reminders",
+  "Bringing back past customers", "Automating office work",
+  "Simple AI training", "AI search and Google",
+];
 const GMAIL_NOT_SETUP =
   "Gmail connect is not set up yet. Owner: add the Google secrets " +
   "(GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, TOKEN_ENCRYPTION_KEY) to the Worker first.";
@@ -121,9 +137,11 @@ const PRIVACY_HTML = `<!doctype html>
       <li>To let approved team members log in and use Resultora.</li>
       <li>To send only the emails a person has read and approved,
       from the Gmail that person chose.</li>
-      <li>Later, to show replies to emails Resultora sent, so a
-      person can read, edit, and approve an answer. Resultora does
-      not read any other email in your inbox.</li>
+      <li>Only if you tap “Enable reply reading” for a Gmail and
+      reconnect it: to show replies to emails Resultora sent, so a
+      person can read, edit, and approve an answer. Resultora only
+      opens threads it sent and does not read any other email in
+      your inbox. The normal Gmail connection is send-only.</li>
       <li>To respect stop requests: a business that says no is never
       emailed again by the team.</li>
     </ul>
@@ -313,6 +331,105 @@ const SCHEMA_STATEMENTS = [
      created_at TEXT NOT NULL,
      updated_at TEXT NOT NULL
    )`,
+
+  `CREATE TABLE IF NOT EXISTS sent_emails (
+     id TEXT PRIMARY KEY,
+     business_id TEXT NOT NULL REFERENCES businesses (id) ON DELETE CASCADE,
+     draft_id TEXT REFERENCES drafts (id) ON DELETE SET NULL,
+     follow_up_id TEXT,
+     reply_id TEXT,
+     sender_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+     gmail_account_id TEXT NOT NULL REFERENCES gmail_accounts (id) ON DELETE CASCADE,
+     kind TEXT NOT NULL DEFAULT 'first' CHECK (kind IN ('first','follow_up','reply')),
+     recipient TEXT NOT NULL,
+     subject TEXT NOT NULL DEFAULT '',
+     body TEXT NOT NULL DEFAULT '',
+     gmail_message_id TEXT NOT NULL DEFAULT '',
+     gmail_thread_id TEXT NOT NULL DEFAULT '',
+     status TEXT NOT NULL DEFAULT 'sending'
+       CHECK (status IN ('sending','sent','failed')),
+     error TEXT NOT NULL DEFAULT '',
+     sent_at TEXT,
+     created_at TEXT NOT NULL,
+     updated_at TEXT NOT NULL
+   )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS sent_first_business_idx
+     ON sent_emails (business_id) WHERE kind = 'first' AND status <> 'failed'`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS sent_followup_idx
+     ON sent_emails (follow_up_id) WHERE kind = 'follow_up' AND status <> 'failed' AND follow_up_id IS NOT NULL`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS sent_reply_idx
+     ON sent_emails (reply_id) WHERE kind = 'reply' AND status <> 'failed' AND reply_id IS NOT NULL`,
+  `CREATE TABLE IF NOT EXISTS follow_ups (
+     id TEXT PRIMARY KEY,
+     business_id TEXT NOT NULL REFERENCES businesses (id) ON DELETE CASCADE,
+     sent_email_id TEXT NOT NULL REFERENCES sent_emails (id) ON DELETE CASCADE,
+     owner_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+     gmail_account_id TEXT REFERENCES gmail_accounts (id) ON DELETE SET NULL,
+     stage INTEGER NOT NULL CHECK (stage IN (3,7,14)),
+     due_at TEXT NOT NULL,
+     subject TEXT NOT NULL DEFAULT '',
+     body TEXT NOT NULL DEFAULT '',
+     status TEXT NOT NULL DEFAULT 'scheduled'
+       CHECK (status IN ('scheduled','due','approved','rejected','sending','sent','cancelled','snoozed')),
+     approved_at TEXT,
+     sent_at TEXT,
+     created_at TEXT NOT NULL,
+     updated_at TEXT NOT NULL,
+     UNIQUE (sent_email_id, stage)
+   )`,
+  `CREATE TABLE IF NOT EXISTS replies (
+     id TEXT PRIMARY KEY,
+     business_id TEXT NOT NULL REFERENCES businesses (id) ON DELETE CASCADE,
+     sent_email_id TEXT REFERENCES sent_emails (id) ON DELETE SET NULL,
+     owner_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+     gmail_account_id TEXT REFERENCES gmail_accounts (id) ON DELETE SET NULL,
+     gmail_message_id TEXT NOT NULL UNIQUE,
+     gmail_thread_id TEXT NOT NULL DEFAULT '',
+     from_email TEXT NOT NULL DEFAULT '',
+     subject TEXT NOT NULL DEFAULT '',
+     body TEXT NOT NULL DEFAULT '',
+     intent TEXT NOT NULL DEFAULT 'unsure',
+     draft_subject TEXT NOT NULL DEFAULT '',
+     draft_body TEXT NOT NULL DEFAULT '',
+     status TEXT NOT NULL DEFAULT 'new'
+       CHECK (status IN ('new','approved','rejected','sending','sent','no_reply_needed','needs_person')),
+     needs_person INTEGER NOT NULL DEFAULT 0,
+     snooze_until TEXT,
+     received_at TEXT,
+     created_at TEXT NOT NULL,
+     updated_at TEXT NOT NULL
+   )`,
+  `CREATE TABLE IF NOT EXISTS feedback (
+     id TEXT PRIMARY KEY,
+     created_by TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+     message TEXT NOT NULL,
+     status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','done')),
+     created_at TEXT NOT NULL,
+     updated_at TEXT NOT NULL
+   )`,
+  `CREATE TABLE IF NOT EXISTS ideas (
+     id TEXT PRIMARY KEY,
+     title TEXT NOT NULL,
+     niches TEXT NOT NULL DEFAULT 'all',
+     sign TEXT NOT NULL DEFAULT '',
+     cost TEXT NOT NULL DEFAULT '',
+     service TEXT NOT NULL DEFAULT '',
+     question TEXT NOT NULL DEFAULT '',
+     weight INTEGER NOT NULL DEFAULT 5,
+     active INTEGER NOT NULL DEFAULT 1,
+     is_custom INTEGER NOT NULL DEFAULT 0,
+     created_by TEXT REFERENCES users (id) ON DELETE SET NULL,
+     created_at TEXT NOT NULL,
+     updated_at TEXT NOT NULL
+   )`,
+  `CREATE TABLE IF NOT EXISTS ai_lessons (
+     id TEXT PRIMARY KEY,
+     lesson TEXT NOT NULL,
+     active INTEGER NOT NULL DEFAULT 1,
+     created_by TEXT REFERENCES users (id) ON DELETE SET NULL,
+     created_at TEXT NOT NULL,
+     updated_at TEXT NOT NULL
+   )`,
   `CREATE TABLE IF NOT EXISTS auth_attempts (
      key_hash TEXT PRIMARY KEY,
      count INTEGER NOT NULL DEFAULT 0,
@@ -333,6 +450,13 @@ const MIGRATION_STATEMENTS = [
   // One connected Gmail belongs to one member only, team-wide.
   `CREATE UNIQUE INDEX IF NOT EXISTS gmail_connected_email_idx
      ON gmail_accounts (lower(email)) WHERE status = 'connected'`,
+  "ALTER TABLE gmail_accounts ADD COLUMN scopes TEXT NOT NULL DEFAULT ''",
+  "ALTER TABLE gmail_accounts ADD COLUMN warmup_started_at TEXT",
+  "ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0",
+  "ALTER TABLE oauth_states ADD COLUMN mode TEXT NOT NULL DEFAULT 'send'",
+  "ALTER TABLE oauth_states ADD COLUMN gmail_account_id TEXT",
+  "ALTER TABLE drafts ADD COLUMN idea_id TEXT NOT NULL DEFAULT ''",
+  "ALTER TABLE drafts ADD COLUMN idea_test INTEGER NOT NULL DEFAULT 0",
 ];
 
 // Create tables on first API use so deploy is one step.
@@ -350,6 +474,15 @@ function ensureSchema(db) {
            (id, real_sending, paused, business_name, business_address, created_at, updated_at)
          VALUES (1, 0, 0, 'Resultora', '', ?, ?)`
       ).bind(now, now).run();
+      for (const idea of IDEAS) {
+        await db.prepare(
+          `INSERT OR IGNORE INTO ideas
+             (id, title, niches, sign, cost, service, question, weight,
+              active, is_custom, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?)`
+        ).bind(idea.id, idea.title, idea.niches, idea.sign, idea.cost,
+               idea.service, idea.question, idea.weight, now, now).run();
+      }
     })().catch((err) => { schemaReady.delete(db); throw err; }));
   }
   return schemaReady.get(db);
@@ -433,6 +566,7 @@ function publicProfile(row) {
   return {
     id: row.id, name: row.name, email: row.email,
     role: row.role, status: row.status, created_at: row.created_at,
+    must_change_password: !!row.must_change_password,
   };
 }
 
@@ -443,6 +577,7 @@ function publicSettings(row) {
     paused: !!row.paused,
     business_name: row.business_name,
     business_address: row.business_address,
+    services: SERVICES,
     updated_at: row.updated_at,
   };
 }
@@ -455,7 +590,15 @@ function lagosDate(date = new Date()) {
 }
 
 // Never includes the stored (encrypted) token.
+function effectiveDailyLimit(row) {
+  const limit = row.daily_limit || 100;
+  if (!row.warmup_enabled) return limit;
+  const day = Math.max(0, Math.min(21, row.warmup_day || 0));
+  if (day >= 21) return limit;
+  return Math.min(limit, Math.ceil(5 + (limit - 5) * (day / 21)));
+}
 function publicGmail(row) {
+  const scopes = String(row.scopes || "");
   return {
     id: row.id, email: row.email, daily_limit: row.daily_limit,
     warmup_enabled: !!row.warmup_enabled, warmup_day: row.warmup_day,
@@ -463,6 +606,12 @@ function publicGmail(row) {
     connected_at: row.connected_at || null,
     last_test_at: row.last_test_at || null,
     sent_today: row.sent_date === lagosDate() ? (row.sent_today || 0) : 0,
+    effective_limit: effectiveDailyLimit(row),
+    warmup_label: row.warmup_enabled
+      ? `warm-up day ${row.warmup_day || 0} of 21 · up to ${effectiveDailyLimit(row)} today`
+      : "no warm-up",
+    scopes,
+    reply_reading: scopes.includes("gmail.readonly"),
   };
 }
 
@@ -631,7 +780,7 @@ async function freshAccessToken(db, config, row) {
       await db.prepare(
         `UPDATE gmail_accounts
          SET status = 'disconnected', refresh_token_encrypted = NULL,
-             token_iv = NULL, connected_at = NULL, updated_at = ?
+             token_iv = NULL, connected_at = NULL, scopes = '', updated_at = ?
          WHERE id = ?`
       ).bind(nowIso(), row.id).run();
     }
@@ -764,21 +913,35 @@ async function handleLogout(db, request) {
 async function handleGmailConnect(db, env, url, user) {
   const config = googleConfig(env);
   if (!config) return fail(503, GMAIL_NOT_SETUP);
+  const mode = url.searchParams.get("mode") === "readonly" ? "readonly" : "send";
+  const gmailId = cleanText(url.searchParams.get("gmail_id"), 80);
+  let targetGmail = null;
+  if (mode === "readonly") {
+    if (!gmailId) return fail(400, "Please choose which Gmail should read replies.");
+    targetGmail = await db.prepare(
+      "SELECT * FROM gmail_accounts WHERE id = ? AND owner_id = ? AND status = 'connected'"
+    ).bind(gmailId, user.id).first();
+    if (!targetGmail) return fail(404, "That connected Gmail was not found on your list.");
+  }
   await db.prepare("DELETE FROM oauth_states WHERE expires_at <= ?")
     .bind(nowIso()).run();
   const state = bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32)));
   const now = new Date();
   await db.prepare(
-    "INSERT INTO oauth_states (state_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)"
+    `INSERT INTO oauth_states
+       (state_hash, user_id, created_at, expires_at, mode, gmail_account_id)
+     VALUES (?, ?, ?, ?, ?, ?)`
   ).bind(await sha256Hex(state), user.id, now.toISOString(),
-         new Date(now.getTime() + OAUTH_STATE_MS).toISOString()).run();
+         new Date(now.getTime() + OAUTH_STATE_MS).toISOString(),
+         mode, targetGmail ? targetGmail.id : null).run();
   const params = new URLSearchParams({
     client_id: config.clientId,
     redirect_uri: url.origin + "/api/gmail/callback",
     response_type: "code",
-    scope: GOOGLE_SCOPES,
+    scope: mode === "readonly" ? GOOGLE_READONLY_SCOPES : GOOGLE_SCOPES,
     access_type: "offline",
     prompt: "consent select_account",
+    ...(targetGmail ? { login_hint: targetGmail.email } : {}),
     state,
   });
   return redirect("https://accounts.google.com/o/oauth2/v2/auth?" + params.toString());
@@ -821,6 +984,18 @@ async function handleGmailCallback(db, env, url, user) {
   });
   const info = await infoRes.json().catch(() => ({}));
   const email = cleanEmail(info.email);
+  const grantedScopes = cleanText(token.data.scope || "", 1000);
+  if (stateRow.mode === "readonly" && stateRow.gmail_account_id) {
+    const target = await db.prepare(
+      "SELECT * FROM gmail_accounts WHERE id = ? AND owner_id = ?"
+    ).bind(stateRow.gmail_account_id, user.id).first();
+    if (!target || target.email.toLowerCase() !== email) {
+      return gmailRedirect(url, { error: "wrong_gmail" });
+    }
+    if (!grantedScopes.includes("gmail.readonly")) {
+      return gmailRedirect(url, { error: "no_readonly" });
+    }
+  }
   if (!infoRes.ok || !validEmail(email)) {
     return gmailRedirect(url, { error: "google" });
   }
@@ -851,19 +1026,19 @@ async function handleGmailCallback(db, env, url, user) {
       await db.prepare(
         `UPDATE gmail_accounts
          SET status = 'connected', refresh_token_encrypted = ?, token_iv = ?,
-             connected_at = ?, updated_at = ?
+             connected_at = ?, scopes = ?, updated_at = ?
          WHERE id = ? AND owner_id = ?`
       ).bind(encrypted.refresh_token_encrypted, encrypted.token_iv,
-             now, now, mine.id, user.id).run();
+             now, grantedScopes || GOOGLE_SCOPES, now, mine.id, user.id).run();
     } else {
       await db.prepare(
         `INSERT INTO gmail_accounts
            (id, owner_id, email, status, refresh_token_encrypted, token_iv,
-            connected_at, created_at, updated_at)
-         VALUES (?, ?, ?, 'connected', ?, ?, ?, ?, ?)`
+            connected_at, scopes, created_at, updated_at)
+         VALUES (?, ?, ?, 'connected', ?, ?, ?, ?, ?, ?)`
       ).bind(crypto.randomUUID(), user.id, email,
              encrypted.refresh_token_encrypted, encrypted.token_iv,
-             now, now, now).run();
+             now, grantedScopes || GOOGLE_SCOPES, now, now).run();
     }
   } catch (err) {
     if (/unique|constraint/i.test(String(err && err.message))) {
@@ -871,7 +1046,8 @@ async function handleGmailCallback(db, env, url, user) {
     }
     throw err;
   }
-  return gmailRedirect(url, { connected: email });
+  return gmailRedirect(url, stateRow.mode === "readonly"
+    ? { connected: email, reply_reading: "1" } : { connected: email });
 }
 
 // POST /api/gmail-accounts/:id/disconnect — own rows only.
@@ -894,7 +1070,7 @@ async function handleGmailDisconnect(db, env, user, id) {
   await db.prepare(
     `UPDATE gmail_accounts
      SET status = 'not_connected', refresh_token_encrypted = NULL,
-         token_iv = NULL, connected_at = NULL, updated_at = ?
+         token_iv = NULL, connected_at = NULL, scopes = '', updated_at = ?
      WHERE id = ? AND owner_id = ?`
   ).bind(nowIso(), id, user.id).run();
   const fresh = await db.prepare(
@@ -984,7 +1160,7 @@ async function handleGmailTest(db, env, user, id) {
 }
 
 // ------------------------------------------------------------
-// Step 4: business research + unique draft + approval queue
+// Business research + unique draft + approval queue
 //
 // Source decision (honest): Overture Maps places are published
 // as large GeoParquet files on S3/Azure and are normally queried
@@ -996,8 +1172,8 @@ async function handleGmailTest(db, env, user, id) {
 // the next pipeline step (offline extract -> D1). Lists are
 // never copied from Google Maps, Yelp, LinkedIn or Facebook.
 //
-// Research never sends email. Approved drafts wait for the
-// sending step.
+// Research itself never sends email; sending is a separate
+// approved action further down.
 // ------------------------------------------------------------
 
 const RESEARCH_MAX_PER_RUN = 50; // Worker time limits: batch larger asks
@@ -1593,7 +1769,7 @@ function composeFallbackDraft(b, user, settings) {
            body: body + "\n\n" + signOff(user, settings) };
 }
 
-async function composeDraft(env, b, user, settings) {
+async function composeDraft(env, b, user, settings, lessons = []) {
   const fallback = composeFallbackDraft(b, user, settings);
   if (!env.AI || typeof env.AI.run !== "function") return fallback;
   const idea = ideaById(b.problemId);
@@ -1616,7 +1792,10 @@ async function composeDraft(env, b, user, settings) {
             "Use ONLY the proven facts given. Never invent clients, reviews, results, " +
             "prices or promises. No price, no list of services, no links, no false praise. " +
             "One problem or question, cost framed with 'may', end with the one easy question given. " +
-            "Write only the email body, no subject, no sign-off." },
+            "Write only the email body, no subject, no sign-off." +
+            (lessons.length
+              ? " Owner-approved lessons to follow: " + lessons.join(" | ")
+              : "") },
           { role: "user", content: facts },
         ],
         max_tokens: 350,
@@ -1701,6 +1880,9 @@ async function runResearch(db, env, user, input) {
     if (s.domain) stopDomains.add(s.domain.toLowerCase());
   }
   const settings = await getSettings(db);
+  const lessonRows = await db.prepare(
+    "SELECT lesson FROM ai_lessons WHERE active = 1 ORDER BY created_at ASC").all();
+  const lessons = lessonRows.results.map((r) => r.lesson);
 
   const nameCounts = new Map();
   for (const c of candidates) {
@@ -1793,7 +1975,9 @@ async function runResearch(db, env, user, input) {
 
   kept.sort((a, b) => b.score - a.score);
   const saved = [];
+  let keptIndex = 0;
   for (const item of kept) {
+    keptIndex++;
     const c = item.candidate;
     const businessId = crypto.randomUUID();
     const draftInput = {
@@ -1804,7 +1988,7 @@ async function runResearch(db, env, user, input) {
       websiteDescription: item.checks.description,
       copyrightYear: item.checks.copyrightYear,
     };
-    const draft = await composeDraft(env, draftInput, user, settings);
+    const draft = await composeDraft(env, draftInput, user, settings, lessons);
     try {
       await db.prepare(
         `INSERT INTO businesses
@@ -1843,10 +2027,11 @@ async function runResearch(db, env, user, input) {
     }
     await db.prepare(
       `INSERT INTO drafts (id, business_id, created_by, subject, body,
-         status, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, 'draft', ?, ?)`
+         status, idea_id, idea_test, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?)`
     ).bind(crypto.randomUUID(), businessId, user.id, draft.subject,
-           draft.body, now, now).run();
+           draft.body, item.problemId, keptIndex % 5 === 0 ? 1 : 0,
+           now, now).run();
     saved.push(businessId);
   }
 
@@ -1923,6 +2108,8 @@ function publicBusiness(row, user) {
       independent: mine ? !!row.draft_independent : false,
       right_person: mine ? !!row.draft_right_person : false,
       approved_at: row.draft_approved_at,
+      idea_id: row.draft_idea_id || row.problem_id,
+      idea_test: !!row.draft_idea_test,
     } : null,
   };
 }
@@ -1935,7 +2122,8 @@ async function listBusinesses(db, user) {
             d.status AS draft_status, d.still_open AS draft_still_open,
             d.independent AS draft_independent,
             d.right_person AS draft_right_person,
-            d.approved_at AS draft_approved_at,
+            d.approved_at AS draft_approved_at, d.idea_id AS draft_idea_id,
+            d.idea_test AS draft_idea_test,
             du.name AS draft_owner_name
      FROM businesses b
      LEFT JOIN users u ON u.id = b.created_by
@@ -2056,7 +2244,7 @@ async function handleDraftApprove(db, user, request, id) {
          nowIso(), nowIso(), id, user.id).run();
   const listing = await listBusinesses(db, user);
   return json({ ok: true,
-    message: "Approved. Ready to send (sending step next) — nothing has been sent.",
+    message: "Approved. Ready to send — choose your Gmail and tap Send when you are ready. Nothing has been sent yet.",
     ...listing });
 }
 
@@ -2071,27 +2259,1214 @@ async function handleDraftReject(db, user, id) {
   return json({ ok: true, ...listing });
 }
 
-function ideasPayload() {
+// ------------------------------------------------------------
+// Complete app: sending, follow-ups, replies, reports, tools
+// A person must approve + tap Send for EVERY email. The
+// scheduled job only prepares follow-up drafts and checks for
+// replies; it never sends anything.
+// ------------------------------------------------------------
+
+const headerSafe = (v, max = 300) =>
+  cleanText(String(v ?? "").replace(/[\r\n]+/g, " "), max);
+
+async function stopRowFor(db, business) {
+  return db.prepare(
+    `SELECT id FROM do_not_contact
+     WHERE lower(business_key) = lower(?)
+        OR (? <> '' AND lower(email) = lower(?))
+        OR (? <> '' AND lower(domain) = lower(?))`
+  ).bind(business.business_key || "", business.email || "", business.email || "",
+         business.domain || "", business.domain || "").first();
+}
+
+async function addStop(db, business, reason, userId) {
+  const now = nowIso();
+  const inserts = [];
+  if (business.business_key) inserts.push(["business_key", business.business_key]);
+  if (business.email) inserts.push(["email", business.email.toLowerCase()]);
+  if (business.domain) inserts.push(["domain", business.domain.toLowerCase()]);
+  for (const [col, val] of inserts) {
+    try {
+      await db.prepare(
+        `INSERT INTO do_not_contact (id, ${col}, reason, created_by, created_at)
+         VALUES (?, ?, ?, ?, ?)`
+      ).bind(crypto.randomUUID(), val, reason, userId || null, now).run();
+    } catch { /* already blocked: permanent either way */ }
+  }
+  await db.prepare(
+    `UPDATE follow_ups SET status = 'cancelled', updated_at = ?
+     WHERE business_id = ? AND status IN ('scheduled','due','approved','snoozed')`
+  ).bind(now, business.id).run();
+  await db.prepare(
+    "UPDATE businesses SET status = 'stopped', updated_at = ? WHERE id = ?"
+  ).bind(now, business.id).run();
+}
+
+// Shared send gate. Returns {settings, gmail} or {failResponse}.
+async function sendGate(db, user, gmailId) {
+  const settings = await getSettings(db);
+  if (!settings || !settings.real_sending) {
+    return { failResponse: fail(403,
+      "Real sending is Off. The owner must turn Real sending On before any email can go to a business.") };
+  }
+  if (settings.paused) {
+    return { failResponse: fail(403,
+      "Paused for everyone: the owner has paused all sending. Ask the owner to lift the pause.") };
+  }
+  if (!cleanText(settings.business_name, 120) ||
+      !cleanText(settings.business_address, 300)) {
+    return { failResponse: fail(400,
+      "Before sending, the owner must save the business name and real business address on My page. They go at the end of every email.") };
+  }
+  const gmail = await db.prepare(
+    "SELECT * FROM gmail_accounts WHERE id = ? AND owner_id = ?"
+  ).bind(gmailId, user.id).first();
+  if (!gmail) return { failResponse: fail(404, "That Gmail was not found on your list.") };
+  if (gmail.status !== "connected" || !gmail.refresh_token_encrypted) {
+    return { failResponse: fail(400, "Connect that Gmail first, then send.") };
+  }
+  const sentToday = gmail.sent_date === lagosDate() ? (gmail.sent_today || 0) : 0;
+  const limit = effectiveDailyLimit(gmail);
+  if (sentToday >= limit) {
+    return { failResponse: fail(429,
+      `That Gmail has reached today's limit (${sentToday} of ${limit}` +
+      (gmail.warmup_enabled ? ", warm-up day " + (gmail.warmup_day || 0) + " of 21" : "") +
+      "). Choose another Gmail or wait until tomorrow.") };
+  }
+  return { settings, gmail, sentToday, limit };
+}
+
+// Claim one of today's sends atomically-ish (single UPDATE with
+// the limit in the WHERE), so two taps cannot both pass.
+async function claimDailySend(db, gmail) {
+  const today = lagosDate();
+  const limit = effectiveDailyLimit(gmail);
+  const result = await db.prepare(
+    `UPDATE gmail_accounts
+     SET sent_today = CASE WHEN sent_date = ? THEN sent_today + 1 ELSE 1 END,
+         sent_date = ?, updated_at = ?
+     WHERE id = ? AND (sent_date <> ? OR sent_today < ?)`
+  ).bind(today, today, nowIso(), gmail.id, today, limit).run();
+  return !!(result.meta && result.meta.changes > 0);
+}
+async function releaseDailySend(db, gmail) {
+  await db.prepare(
+    `UPDATE gmail_accounts
+     SET sent_today = MAX(0, sent_today - 1), updated_at = ?
+     WHERE id = ? AND sent_date = ?`
+  ).bind(nowIso(), gmail.id, lagosDate()).run();
+}
+
+async function gmailSendMessage(db, env, gmail, { to, subject, body, threadId }) {
+  const config = googleConfig(env);
+  if (!config) throw new Error("gmail_not_setup");
+  const accessToken = await freshAccessToken(db, config, gmail);
+  if (!accessToken) throw new Error("gmail_reconnect");
+  const lines = [
+    "From: " + headerSafe(gmail.email),
+    "To: " + headerSafe(to),
+    "Subject: " + headerSafe(subject, 200),
+    "Content-Type: text/plain; charset=utf-8",
+    "",
+    String(body || "").slice(0, 8000),
+  ];
+  const payload = { raw: bytesToBase64Url(new TextEncoder().encode(lines.join("\r\n"))) };
+  if (threadId) payload.threadId = threadId;
+  const res = await fetch(
+    "https://gmail.googleapis.com/gmail/v1/users/me/messages/send", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer " + accessToken,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(payload),
+    });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error("gmail_send_failed");
+  return { id: data.id || "", threadId: data.threadId || threadId || "" };
+}
+
+// Insert the claim row BEFORE calling Gmail. Unique partial
+// indexes make a double-click / retry fail instead of sending twice.
+async function claimSentRow(db, fields) {
+  const id = crypto.randomUUID();
+  const now = nowIso();
+  try {
+    await db.prepare(
+      `INSERT INTO sent_emails
+         (id, business_id, draft_id, follow_up_id, reply_id, sender_id,
+          gmail_account_id, kind, recipient, subject, body, status,
+          created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'sending', ?, ?)`
+    ).bind(id, fields.businessId, fields.draftId || null,
+           fields.followUpId || null, fields.replyId || null,
+           fields.senderId, fields.gmailId, fields.kind,
+           fields.recipient, fields.subject, fields.body, now, now).run();
+  } catch (err) {
+    if (/unique|constraint/i.test(String(err && err.message))) return null;
+    throw err;
+  }
+  return id;
+}
+
+async function finishSentRow(db, id, result) {
+  await db.prepare(
+    `UPDATE sent_emails
+     SET status = 'sent', gmail_message_id = ?, gmail_thread_id = ?,
+         sent_at = ?, updated_at = ?
+     WHERE id = ?`
+  ).bind(result.id, result.threadId, nowIso(), nowIso(), id).run();
+}
+async function failSentRow(db, id, message) {
+  await db.prepare(
+    "UPDATE sent_emails SET status = 'failed', error = ?, updated_at = ? WHERE id = ?"
+  ).bind(cleanText(message, 300), nowIso(), id).run();
+}
+
+function sendErrorResponse(err) {
+  if (err && err.message === "gmail_not_setup") return fail(503, GMAIL_NOT_SETUP);
+  if (err && err.message === "gmail_reconnect") {
+    return fail(502,
+      "Google did not accept that Gmail's connection any more. Please disconnect it and connect it again. Nothing was sent.");
+  }
+  return fail(502, "Google could not send that email. Nothing was sent. Please try again in a few minutes.");
+}
+
+// POST /api/drafts/:id/send {gmail_account_id}
+async function handleDraftSend(db, env, user, request, id) {
+  const body = await readBody(request) || {};
+  const draft = await db.prepare(
+    `SELECT b.*, b.id AS bid, d.id AS did, d.subject AS subject,
+            d.body AS body, d.status AS status,
+            d.still_open AS still_open, d.independent AS independent,
+            d.right_person AS right_person
+     FROM drafts d JOIN businesses b ON b.id = d.business_id
+     WHERE d.id = ? AND d.created_by = ?`
+  ).bind(id, user.id).first();
+  if (!draft) return fail(404, "That draft was not found on your list.");
+  const business = { ...draft, id: draft.bid, email: draft.email };
+  if (draft.status !== "approved") {
+    return fail(400, "Approve this draft first (tick still open, independent, right person), then send.");
+  }
+  if (!draft.still_open || !draft.independent || !draft.right_person) {
+    return fail(400, "Before sending, tick all three: still open, independent, and right person.");
+  }
+  if (!validEmail(business.email || "")) {
+    return fail(400, "This business has no public email, so it cannot be emailed. We never guess an email.");
+  }
+  if (await stopRowFor(db, business)) {
+    return fail(403, "This business is on the do-not-contact list, so it cannot be emailed.");
+  }
+  const already = await db.prepare(
+    `SELECT id FROM sent_emails
+     WHERE business_id = ? AND kind = 'first' AND status <> 'failed'`
+  ).bind(business.id).first();
+  if (already) {
+    return fail(409, "This business has already been emailed by the team, so it cannot be emailed again.");
+  }
+  const gate = await sendGate(db, user, cleanText(body.gmail_account_id, 80));
+  if (gate.failResponse) return gate.failResponse;
+  const claimId = await claimSentRow(db, {
+    businessId: business.id, draftId: draft.did, senderId: user.id,
+    gmailId: gate.gmail.id, kind: "first", recipient: business.email,
+    subject: draft.subject, body: draft.body,
+  });
+  if (!claimId) {
+    return fail(409, "This business is already being emailed or has been emailed. It will not be sent twice.");
+  }
+  if (!(await claimDailySend(db, gate.gmail))) {
+    await failSentRow(db, claimId, "daily limit");
+    return fail(429, "That Gmail has reached today's limit. Choose another Gmail or wait until tomorrow.");
+  }
+  let result;
+  try {
+    result = await gmailSendMessage(db, env, gate.gmail, {
+      to: business.email, subject: draft.subject, body: draft.body });
+  } catch (err) {
+    await failSentRow(db, claimId, err.message);
+    await releaseDailySend(db, gate.gmail);
+    return sendErrorResponse(err);
+  }
+  await finishSentRow(db, claimId, result);
+  const now = nowIso();
+  await db.prepare(
+    "UPDATE businesses SET status = 'contacted', updated_at = ? WHERE id = ?"
+  ).bind(now, business.id).run();
+  for (const stage of [3, 7, 14]) {
+    const due = new Date(Date.now() + stage * 24 * 60 * 60 * 1000).toISOString();
+    try {
+      await db.prepare(
+        `INSERT INTO follow_ups
+           (id, business_id, sent_email_id, owner_id, gmail_account_id,
+            stage, due_at, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'scheduled', ?, ?)`
+      ).bind(crypto.randomUUID(), business.id, claimId, user.id,
+             gate.gmail.id, stage, due, now, now).run();
+    } catch { /* already scheduled */ }
+  }
+  const listing = await listBusinesses(db, user);
+  return json({ ok: true,
+    message: `Sent to ${business.email} from ${gate.gmail.email}. Follow-ups are set for 3, 7 and 14 days — each one still needs your approval.`,
+    ...listing });
+}
+
+// ---------- follow-ups ----------
+
+function composeFollowUp(business, stage, user, settings) {
+  const idea = ideaById(business.problem_id);
+  const first = String(user.name || "").trim().split(/\s+/)[0] || "there";
+  const variants = {
+    3: [
+      `Hello ${business.name} team, just bringing my note back to the top of your inbox.`,
+      business.label === "True detail"
+        ? idea.detail({ name: business.name, city: business.city, copyrightYear: null })
+        : "I asked one quick question about getting customers online.",
+      idea.question,
+    ],
+    7: [
+      `Hello, I know inboxes get busy at ${business.name}, so one short follow-up from me.`,
+      business.label === "True detail"
+        ? `The thing I noticed may mean ${idea.cost.charAt(0).toLowerCase()}${idea.cost.slice(1)}`
+        : "I still do not want to guess what you need.",
+      "Would a free one-page check help you see it clearly?",
+    ],
+    14: [
+      `Hello ${business.name} team, this is my last note about this.`,
+      "If getting more customers online is not a focus right now, no problem at all.",
+      "Should I close this, or would you like the free one-page check?",
+    ],
+  };
+  return {
+    subject: `Re: A quick question for ${business.name}`,
+    body: variants[stage].join("\n\n") + "\n\n" + signOff(user, settings),
+    first,
+  };
+}
+
+// Prepare due follow-up drafts. Never sends. Stops on reply/stop.
+async function prepareFollowUps(db) {
+  const settings = await getSettings(db);
+  if (settings && settings.paused) return { prepared: 0, paused: true };
+  const { results } = await db.prepare(
+    `SELECT f.*, b.name, b.city, b.label, b.problem_id, b.business_key,
+            b.email, b.domain, u.name AS owner_name
+     FROM follow_ups f
+     JOIN businesses b ON b.id = f.business_id
+     JOIN users u ON u.id = f.owner_id
+     WHERE f.status IN ('scheduled','snoozed') AND f.due_at <= ?
+     ORDER BY f.due_at ASC LIMIT 100`
+  ).bind(nowIso()).all();
+  let prepared = 0;
+  for (const f of results) {
+    const replied = await db.prepare(
+      `SELECT id FROM replies WHERE business_id = ?
+         AND intent NOT IN ('auto_reply') LIMIT 1`
+    ).bind(f.business_id).first();
+    if (replied || await stopRowFor(db, f)) {
+      await db.prepare(
+        "UPDATE follow_ups SET status = 'cancelled', updated_at = ? WHERE id = ?"
+      ).bind(nowIso(), f.id).run();
+      continue;
+    }
+    const draft = composeFollowUp(f, f.stage, { name: f.owner_name }, settings);
+    await db.prepare(
+      `UPDATE follow_ups SET status = 'due', subject = ?, body = ?, updated_at = ?
+       WHERE id = ? AND status IN ('scheduled','snoozed')`
+    ).bind(draft.subject, draft.body, nowIso(), f.id).run();
+    prepared++;
+  }
+  return { prepared };
+}
+
+function publicFollowUp(row) {
+  return {
+    id: row.id, business_id: row.business_id, business_name: row.business_name,
+    business_email: row.business_email, niche: row.niche, stage: row.stage,
+    due_at: row.due_at, subject: row.subject, body: row.body,
+    status: row.status, gmail_account_id: row.gmail_account_id,
+    approved_at: row.approved_at, sent_at: row.sent_at,
+  };
+}
+async function listFollowUps(db, user) {
+  const { results } = await db.prepare(
+    `SELECT f.*, b.name AS business_name, b.email AS business_email, b.niche
+     FROM follow_ups f JOIN businesses b ON b.id = f.business_id
+     WHERE f.owner_id = ? AND f.status IN ('due','approved','scheduled','snoozed')
+     ORDER BY f.due_at ASC LIMIT 200`
+  ).bind(user.id).all();
+  return results.map(publicFollowUp);
+}
+async function ownFollowUp(db, user, id) {
+  return db.prepare(
+    `SELECT f.*, b.name AS business_name, b.email AS business_email,
+            b.business_key, b.domain, b.niche
+     FROM follow_ups f JOIN businesses b ON b.id = f.business_id
+     WHERE f.id = ? AND f.owner_id = ?`
+  ).bind(id, user.id).first();
+}
+
+async function handleFollowUpAction(db, env, user, request, id, action) {
+  const f = await ownFollowUp(db, user, id);
+  if (!f) return fail(404, "That follow-up was not found on your list.");
+  const body = await readBody(request) || {};
+  if (action === "patch") {
+    if (["sent", "cancelled", "sending"].includes(f.status)) {
+      return fail(400, "That follow-up can no longer be changed.");
+    }
+    const sets = [], values = [];
+    if (body.subject !== undefined) { sets.push("subject = ?"); values.push(cleanText(body.subject, 200)); }
+    if (body.body !== undefined) {
+      const text = String(body.body).slice(0, 5000);
+      if (!text.trim()) return fail(400, "The message cannot be empty.");
+      sets.push("body = ?"); values.push(text);
+      if (f.status === "approved") sets.push("status = 'due'", "approved_at = NULL");
+    }
+    if (body.gmail_account_id !== undefined) {
+      sets.push("gmail_account_id = ?"); values.push(cleanText(body.gmail_account_id, 80) || null);
+    }
+    if (!sets.length) return fail(400, "Nothing to change.");
+    sets.push("updated_at = ?"); values.push(nowIso(), id, user.id);
+    await db.prepare(
+      `UPDATE follow_ups SET ${sets.join(", ")} WHERE id = ? AND owner_id = ?`
+    ).bind(...values).run();
+    return json({ ok: true, follow_ups: await listFollowUps(db, user) });
+  }
+  if (action === "reject") {
+    await db.prepare(
+      `UPDATE follow_ups SET status = 'rejected', updated_at = ?
+       WHERE id = ? AND owner_id = ? AND status IN ('due','approved','scheduled','snoozed')`
+    ).bind(nowIso(), id, user.id).run();
+    return json({ ok: true, follow_ups: await listFollowUps(db, user),
+      message: "Follow-up rejected. It will not be sent." });
+  }
+  if (action === "approve") {
+    if (f.status !== "due" && f.status !== "approved") {
+      return fail(400, "That follow-up is not due yet.");
+    }
+    const text = body.body !== undefined ? String(body.body).slice(0, 5000) : f.body;
+    if (!text.trim()) return fail(400, "The message cannot be empty.");
+    await db.prepare(
+      `UPDATE follow_ups SET status = 'approved', body = ?, subject = ?,
+         approved_at = ?, updated_at = ? WHERE id = ? AND owner_id = ?`
+    ).bind(text, body.subject !== undefined ? cleanText(body.subject, 200) : f.subject,
+           nowIso(), nowIso(), id, user.id).run();
+    return json({ ok: true, follow_ups: await listFollowUps(db, user),
+      message: "Follow-up approved. Tap Send when you are ready — nothing has been sent yet." });
+  }
+  // send
+  if (f.status !== "approved") {
+    return fail(400, "Approve this follow-up first, then send.");
+  }
+  const business = { id: f.business_id, business_key: f.business_key,
+                     email: f.business_email, domain: f.domain };
+  if (await stopRowFor(db, business)) {
+    return fail(403, "This business is on the do-not-contact list, so it cannot be emailed.");
+  }
+  const replied = await db.prepare(
+    `SELECT id FROM replies WHERE business_id = ? AND intent NOT IN ('auto_reply') LIMIT 1`
+  ).bind(f.business_id).first();
+  if (replied) {
+    await db.prepare(
+      "UPDATE follow_ups SET status = 'cancelled', updated_at = ? WHERE id = ?"
+    ).bind(nowIso(), id).run();
+    return fail(409, "This business already replied, so follow-ups have stopped.");
+  }
+  const gmailId = cleanText(body.gmail_account_id, 80) || f.gmail_account_id;
+  const gate = await sendGate(db, user, gmailId);
+  if (gate.failResponse) return gate.failResponse;
+  const claim = await db.prepare(
+    `UPDATE follow_ups SET status = 'sending', gmail_account_id = ?, updated_at = ?
+     WHERE id = ? AND owner_id = ? AND status = 'approved'`
+  ).bind(gate.gmail.id, nowIso(), id, user.id).run();
+  if (!claim.meta || claim.meta.changes === 0) {
+    return fail(409, "That follow-up is already being sent or has been sent.");
+  }
+  const claimId = await claimSentRow(db, {
+    businessId: f.business_id, followUpId: f.id, senderId: user.id,
+    gmailId: gate.gmail.id, kind: "follow_up", recipient: f.business_email,
+    subject: f.subject, body: f.body,
+  });
+  if (!claimId) {
+    return fail(409, "That follow-up has already been sent. It will not be sent twice.");
+  }
+  if (!(await claimDailySend(db, gate.gmail))) {
+    await failSentRow(db, claimId, "daily limit");
+    await db.prepare(
+      "UPDATE follow_ups SET status = 'approved', updated_at = ? WHERE id = ?"
+    ).bind(nowIso(), id).run();
+    return fail(429, "That Gmail has reached today's limit. Choose another Gmail or wait until tomorrow.");
+  }
+  let result;
+  try {
+    const first = await db.prepare(
+      "SELECT gmail_thread_id FROM sent_emails WHERE id = ?"
+    ).bind(f.sent_email_id).first();
+    result = await gmailSendMessage(db, env, gate.gmail, {
+      to: f.business_email, subject: f.subject, body: f.body,
+      threadId: first && first.gmail_thread_id ? first.gmail_thread_id : "" });
+  } catch (err) {
+    await failSentRow(db, claimId, err.message);
+    await releaseDailySend(db, gate.gmail);
+    await db.prepare(
+      "UPDATE follow_ups SET status = 'approved', updated_at = ? WHERE id = ?"
+    ).bind(nowIso(), id).run();
+    return sendErrorResponse(err);
+  }
+  await finishSentRow(db, claimId, result);
+  await db.prepare(
+    "UPDATE follow_ups SET status = 'sent', sent_at = ?, updated_at = ? WHERE id = ?"
+  ).bind(nowIso(), nowIso(), id).run();
+  return json({ ok: true, follow_ups: await listFollowUps(db, user),
+    message: `Follow-up sent to ${f.business_email} from ${gate.gmail.email}.` });
+}
+
+// ---------- replies ----------
+
+const REPLY_INTENTS = ["interested", "question", "price", "free_check",
+  "robot", "where", "real", "not_now", "wrong_person",
+  "already_has_someone", "wants_call", "no_calls", "stop",
+  "angry_legal_sad", "auto_reply", "unsure"];
+
+function classifyReplyRules(text) {
+  const t = " " + String(text || "").toLowerCase().replace(/\s+/g, " ") + " ";
+  if (/out of office|automatic reply|auto-reply|away from (the )?office|on (annual )?leave|will return on/.test(t)) return "auto_reply";
+  if (/no thanks|stop emailing|unsubscribe|remove me|do not (email|contact)|not interested|leave me alone/.test(t)) return "stop";
+  if (/lawyer|legal action|sue you|court|harassment|my (husband|wife|mother|father) (died|passed)|bereavement|funeral/.test(t)) return "angry_legal_sad";
+  if (/how much|what.*(price|cost|charge)|pricing|your rates|quote/.test(t)) return "price";
+  if (/is (it|the check|this) free|free check|do you charge for/.test(t)) return "free_check";
+  if (/are you (a )?(robot|bot|ai)|is this (a )?(robot|bot|automated)|real person/.test(t)) return "robot";
+  if (/where are you|where.*based|which country|your location/.test(t)) return "where";
+  if (/are you real|is this (real|a scam|legit)|prove you/.test(t)) return "real";
+  if (/no calls|don'?t call|do not call|email only|only email/.test(t)) return "no_calls";
+  if (/call me|book a call|phone call|let'?s talk|speak (on|by) phone|schedule a call/.test(t)) return "wants_call";
+  if (/wrong person|not my (job|department)|contact .* instead|speak to|reach out to|email .* instead/.test(t)) return "wrong_person";
+  if (/already (have|has|work with)|we have (someone|an agency|a company)|our (agency|developer|marketing)/.test(t)) return "already_has_someone";
+  if (/not now|next (month|year|quarter)|try (again|later)|in a few (weeks|months)|after (christmas|the holidays)|busy right now/.test(t)) return "not_now";
+  if (/interested|sounds good|tell me more|yes please|send (me )?(the|more)|let'?s do it|go ahead/.test(t)) return "interested";
+  if (t.includes("?")) return "question";
+  if (/[^\x00-\x7F]{4,}/.test(String(text || ""))) return "unsure";
+  return "unsure";
+}
+
+async function classifyReply(env, text) {
+  const rule = classifyReplyRules(text);
+  if (!env.AI || typeof env.AI.run !== "function") return rule;
+  try {
+    const model = String(env.AI_MODEL || "@cf/google/gemma-4-26b-a4b-it");
+    const result = await Promise.race([
+      env.AI.run(model, {
+        messages: [
+          { role: "system", content:
+            "Classify this business email reply into exactly one label: " +
+            REPLY_INTENTS.join(", ") +
+            ". Answer with only the label. Stop/clear-no is 'stop'. " +
+            "Angry, legal or sad news is 'angry_legal_sad'." },
+          { role: "user", content: String(text || "").slice(0, 2000) },
+        ],
+        max_tokens: 20,
+      }),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("ai_timeout")), 8000)),
+    ]);
+    const label = String((result && (result.response ||
+      (result.choices && result.choices[0] && result.choices[0].message &&
+       result.choices[0].message.content))) || "").trim().toLowerCase();
+    // Safety labels from rules always win over the AI.
+    if (["stop", "angry_legal_sad", "auto_reply"].includes(rule)) return rule;
+    return REPLY_INTENTS.includes(label) ? label : rule;
+  } catch {
+    return rule;
+  }
+}
+
+function snoozeDateFor(text) {
+  const t = String(text || "").toLowerCase();
+  const now = Date.now();
+  const day = 24 * 60 * 60 * 1000;
+  if (/next year/.test(t)) return new Date(now + 60 * day).toISOString();
+  if (/next month|in a month/.test(t)) return new Date(now + 30 * day).toISOString();
+  if (/few weeks|next quarter/.test(t)) return new Date(now + 21 * day).toISOString();
+  if (/next week/.test(t)) return new Date(now + 7 * day).toISOString();
+  return new Date(now + 14 * day).toISOString();
+}
+
+// Spec answers. Returns {body, needsPerson, noReply}.
+function draftReplyAnswer(intent, business, user, settings, replyText) {
+  const idea = ideaById(business.problem_id);
+  const hello = `Hello ${business.name} team, thank you for replying.`;
+  const sign = "\n\n" + signOff(user, settings);
+  switch (intent) {
+    case "stop":
+      return { body: "", noReply: true };
+    case "angry_legal_sad":
+      return { body: "", needsPerson: true };
+    case "auto_reply":
+      return { body: "", noReply: true };
+    case "unsure":
+      return { body: "", needsPerson: true };
+    case "price":
+      return { body: hello + "\n\nIt depends on what you need, so I don't want to guess. " +
+        "Can I ask what you'd like to change first?" + sign };
+    case "free_check":
+      return { body: hello + "\n\nYes, it's free, and we won't bill you for it. " +
+        "If you want us to do any work after that, we agree on it first.\n\n" +
+        "Shall I send the free one-page check?" + sign };
+    case "robot":
+      return { body: hello + "\n\nSoftware helps write our messages, and a person reads and approves each one.\n\n" +
+        "Would you like me to send the free one-page check?" + sign };
+    case "where":
+      return { body: hello + "\n\nWe are a small team in Lagos, Nigeria, and we work online, " +
+        "so we help businesses in other places by email and calls.\n\n" +
+        "Would the free one-page check be useful?" + sign };
+    case "real":
+      return { body: hello + "\n\nYes, we are real. We are " +
+        ((settings && settings.business_name) || "Resultora") +
+        ", a small team in Lagos, Nigeria, working online. " +
+        "We never ask for passwords or card details by email.\n\n" +
+        "Would you like the free one-page check first?" + sign };
+    case "interested":
+      return { body: hello + "\n\n" +
+        (business.label === "True detail"
+          ? `The one idea is this: ${idea.title.toLowerCase()}. ` +
+            `That may mean ${idea.cost.charAt(0).toLowerCase()}${idea.cost.slice(1)}`
+          : "The idea is to help more customers find and contact you online.") +
+        "\n\nI can send a free one-page check, a short sample, or we can have a 10-minute call. " +
+        "Which would you like first?" + sign };
+    case "not_now":
+      return { body: hello + "\n\nNo problem at all. I will wait and write again later. " +
+        "Is there a better time for you?" + sign };
+    case "wrong_person":
+      return { body: hello + "\n\nThank you for telling me, and sorry for writing to the wrong person. " +
+        "Please, how can I reach the right person?" + sign };
+    case "already_has_someone":
+      return { body: hello + "\n\nThat is fine, and I respect that. " +
+        "If anything is not working well with the current help, what is it?" + sign };
+    case "wants_call":
+      return { body: hello + "\n\nHappy to talk. I can call between 3pm and 8pm Lagos time, " +
+        "Monday to Friday. Please tell me your time zone and a time that suits you in that window, " +
+        "and I will confirm it in your time." + sign };
+    case "no_calls":
+      return { body: hello + "\n\nOf course, email only — I will not call. " +
+        "Shall I send the free one-page check here by email?" + sign };
+    case "question":
+    default:
+      return { body: hello + "\n\nThank you for your question. " +
+        "The short answer is that we help with one clear thing first, " +
+        "and we agree everything before any work starts. " +
+        "The free one-page check shows exactly what we found, with no bill.\n\n" +
+        "What would you like to change first?" + sign };
+  }
+}
+
+function decodeGmailBody(payload) {
+  const decode = (data) => {
+    try {
+      const b64 = String(data).replace(/-/g, "+").replace(/_/g, "/");
+      return new TextDecoder().decode(base64ToBytes(b64));
+    } catch { return ""; }
+  };
+  if (!payload) return "";
+  if (payload.body && payload.body.data && payload.mimeType !== "text/html") {
+    return decode(payload.body.data);
+  }
+  for (const part of payload.parts || []) {
+    if (part.mimeType === "text/plain" && part.body && part.body.data) {
+      return decode(part.body.data);
+    }
+  }
+  for (const part of payload.parts || []) {
+    const inner = decodeGmailBody(part);
+    if (inner) return inner;
+  }
+  if (payload.body && payload.body.data) return stripTags(decode(payload.body.data));
+  return "";
+}
+function gmailHeader(message, name) {
+  const headers = (message.payload && message.payload.headers) || [];
+  const found = headers.find((h) => h.name.toLowerCase() === name.toLowerCase());
+  return found ? found.value : "";
+}
+
+// Check replies for one Gmail. ONLY threads Resultora sent.
+async function checkRepliesForGmail(db, env, gmail) {
+  const config = googleConfig(env);
+  if (!config) return { checked: 0, found: 0 };
+  if (!String(gmail.scopes || "").includes("gmail.readonly")) {
+    return { checked: 0, found: 0, skipped: "no_readonly" };
+  }
+  const accessToken = await freshAccessToken(db, config, gmail);
+  if (!accessToken) return { checked: 0, found: 0, skipped: "reconnect" };
+  const auth = { Authorization: "Bearer " + accessToken };
+  const { results: sentRows } = await db.prepare(
+    `SELECT s.*, b.name AS business_name, b.label, b.problem_id,
+            b.business_key, b.domain, b.email AS business_email,
+            u.name AS sender_name
+     FROM sent_emails s
+     JOIN businesses b ON b.id = s.business_id
+     JOIN users u ON u.id = s.sender_id
+     WHERE s.gmail_account_id = ? AND s.status = 'sent'
+     ORDER BY s.sent_at DESC LIMIT 100`
+  ).bind(gmail.id).all();
+  const settings = await getSettings(db);
+  let found = 0;
+  for (const sent of sentRows) {
+    let messages = [];
+    try {
+      if (sent.gmail_thread_id) {
+        const res = await fetch(
+          "https://gmail.googleapis.com/gmail/v1/users/me/threads/" +
+            encodeURIComponent(sent.gmail_thread_id) + "?format=full",
+          { headers: auth });
+        if (!res.ok) continue;
+        const data = await res.json().catch(() => ({}));
+        messages = data.messages || [];
+      } else {
+        const q = encodeURIComponent(
+          `from:${sent.recipient} subject:${sent.subject}`);
+        const res = await fetch(
+          "https://gmail.googleapis.com/gmail/v1/users/me/messages?q=" + q,
+          { headers: auth });
+        if (!res.ok) continue;
+        const data = await res.json().catch(() => ({}));
+        for (const ref of (data.messages || []).slice(0, 5)) {
+          const one = await fetch(
+            "https://gmail.googleapis.com/gmail/v1/users/me/messages/" +
+              encodeURIComponent(ref.id) + "?format=full",
+            { headers: auth });
+          if (one.ok) messages.push(await one.json().catch(() => ({})));
+        }
+      }
+    } catch { continue; }
+    for (const message of messages) {
+      if (!message.id || message.id === sent.gmail_message_id) continue;
+      const from = cleanEmail((gmailHeader(message, "From").match(/<([^>]+)>/) || [])[1] ||
+        gmailHeader(message, "From"));
+      if (!from || from === gmail.email.toLowerCase()) continue;
+      // Only the business we emailed, in a thread we started.
+      if (from !== String(sent.recipient).toLowerCase()) continue;
+      const exists = await db.prepare(
+        "SELECT id FROM replies WHERE gmail_message_id = ?"
+      ).bind(message.id).first();
+      if (exists) continue;
+      const bodyText = (decodeGmailBody(message.payload) || message.snippet || "")
+        .slice(0, 8000);
+      const intent = await classifyReply(env, bodyText);
+      const business = { id: sent.business_id, name: sent.business_name,
+        label: sent.label, problem_id: sent.problem_id,
+        business_key: sent.business_key, domain: sent.domain,
+        email: sent.business_email };
+      const answer = draftReplyAnswer(intent, business,
+        { name: sent.sender_name }, settings, bodyText);
+      const status = answer.noReply ? "no_reply_needed"
+        : answer.needsPerson ? "needs_person" : "new";
+      const now = nowIso();
+      await db.prepare(
+        `INSERT INTO replies
+           (id, business_id, sent_email_id, owner_id, gmail_account_id,
+            gmail_message_id, gmail_thread_id, from_email, subject, body,
+            intent, draft_subject, draft_body, status, needs_person,
+            snooze_until, received_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).bind(crypto.randomUUID(), sent.business_id, sent.id, sent.sender_id,
+             gmail.id, message.id, message.threadId || sent.gmail_thread_id,
+             from, headerSafe(gmailHeader(message, "Subject"), 200),
+             bodyText, intent,
+             "Re: " + headerSafe(sent.subject, 180), answer.body || "",
+             status, answer.needsPerson ? 1 : 0,
+             intent === "not_now" ? snoozeDateFor(bodyText) : null,
+             message.internalDate
+               ? new Date(Number(message.internalDate)).toISOString() : now,
+             now, now).run();
+      found++;
+      if (intent === "stop") {
+        await addStop(db, business, "Business replied: stop / no thanks", sent.sender_id);
+      } else if (intent === "angry_legal_sad") {
+        await db.prepare(
+          `UPDATE follow_ups SET status = 'cancelled', updated_at = ?
+           WHERE business_id = ? AND status IN ('scheduled','due','approved','snoozed')`
+        ).bind(now, sent.business_id).run();
+        await db.prepare(
+          "UPDATE businesses SET status = 'needs_person', updated_at = ? WHERE id = ?"
+        ).bind(now, sent.business_id).run();
+      } else if (intent === "not_now") {
+        await db.prepare(
+          `UPDATE follow_ups SET status = 'snoozed', due_at = ?, updated_at = ?
+           WHERE business_id = ? AND status IN ('scheduled','due','approved')`
+        ).bind(snoozeDateFor(bodyText), now, sent.business_id).run();
+      } else if (intent === "auto_reply") {
+        await db.prepare(
+          `UPDATE follow_ups SET due_at = ?, updated_at = ?
+           WHERE business_id = ? AND status IN ('scheduled','due')`
+        ).bind(new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
+               now, sent.business_id).run();
+      } else {
+        // Any real reply stops follow-ups.
+        await db.prepare(
+          `UPDATE follow_ups SET status = 'cancelled', updated_at = ?
+           WHERE business_id = ? AND status IN ('scheduled','due','approved','snoozed')`
+        ).bind(now, sent.business_id).run();
+        await db.prepare(
+          "UPDATE businesses SET status = 'replied', updated_at = ? WHERE id = ?"
+        ).bind(now, sent.business_id).run();
+      }
+    }
+  }
+  return { checked: sentRows.length, found };
+}
+
+async function checkAllReplies(db, env, userId) {
+  const query = userId
+    ? "SELECT * FROM gmail_accounts WHERE owner_id = ? AND status = 'connected'"
+    : "SELECT * FROM gmail_accounts WHERE status = 'connected'";
+  const stmt = db.prepare(query);
+  const { results } = userId ? await stmt.bind(userId).all() : await stmt.all();
+  let found = 0, checked = 0, skipped = 0;
+  for (const gmail of results) {
+    const r = await checkRepliesForGmail(db, env, gmail);
+    found += r.found; checked += r.checked;
+    if (r.skipped) skipped++;
+  }
+  return { found, checked, skipped, gmails: results.length };
+}
+
+function publicReply(row) {
+  return {
+    id: row.id, business_id: row.business_id, business_name: row.business_name,
+    niche: row.niche, from_email: row.from_email, subject: row.subject,
+    body: row.body, intent: row.intent, draft_subject: row.draft_subject,
+    draft_body: row.draft_body, status: row.status,
+    needs_person: !!row.needs_person, snooze_until: row.snooze_until,
+    received_at: row.received_at, gmail_account_id: row.gmail_account_id,
+  };
+}
+async function listReplies(db, user) {
+  const { results } = await db.prepare(
+    `SELECT r.*, b.name AS business_name, b.niche
+     FROM replies r JOIN businesses b ON b.id = r.business_id
+     WHERE r.owner_id = ? ORDER BY r.created_at DESC LIMIT 200`
+  ).bind(user.id).all();
+  return results.map(publicReply);
+}
+
+async function handleReplyAction(db, env, user, request, id, action) {
+  const reply = await db.prepare(
+    `SELECT r.*, b.name AS business_name, b.email AS business_email,
+            b.business_key, b.domain
+     FROM replies r JOIN businesses b ON b.id = r.business_id
+     WHERE r.id = ? AND r.owner_id = ?`
+  ).bind(id, user.id).first();
+  if (!reply) return fail(404, "That reply was not found on your list.");
+  const body = await readBody(request) || {};
+  if (action === "patch") {
+    if (["sent", "sending"].includes(reply.status)) {
+      return fail(400, "That answer can no longer be changed.");
+    }
+    const sets = [], values = [];
+    if (body.draft_subject !== undefined) {
+      sets.push("draft_subject = ?"); values.push(cleanText(body.draft_subject, 200));
+    }
+    if (body.draft_body !== undefined) {
+      const text = String(body.draft_body).slice(0, 5000);
+      if (!text.trim()) return fail(400, "The answer cannot be empty.");
+      sets.push("draft_body = ?"); values.push(text);
+      if (reply.status === "approved") sets.push("status = 'new'");
+      if (reply.status === "needs_person") sets.push("status = 'new'", "needs_person = 0");
+    }
+    if (!sets.length) return fail(400, "Nothing to change.");
+    sets.push("updated_at = ?"); values.push(nowIso(), id, user.id);
+    await db.prepare(
+      `UPDATE replies SET ${sets.join(", ")} WHERE id = ? AND owner_id = ?`
+    ).bind(...values).run();
+    return json({ ok: true, replies: await listReplies(db, user) });
+  }
+  if (action === "reject") {
+    await db.prepare(
+      `UPDATE replies SET status = 'rejected', updated_at = ?
+       WHERE id = ? AND owner_id = ? AND status IN ('new','approved','needs_person')`
+    ).bind(nowIso(), id, user.id).run();
+    return json({ ok: true, replies: await listReplies(db, user),
+      message: "Answer rejected. Nothing will be sent." });
+  }
+  if (action === "approve") {
+    if (!["new", "approved"].includes(reply.status)) {
+      return fail(400, reply.status === "needs_person"
+        ? "A person must write this answer first. Edit the draft, then approve."
+        : "That answer cannot be approved now.");
+    }
+    const text = body.draft_body !== undefined
+      ? String(body.draft_body).slice(0, 5000) : reply.draft_body;
+    if (!text.trim()) return fail(400, "The answer cannot be empty.");
+    await db.prepare(
+      `UPDATE replies SET status = 'approved', draft_body = ?, draft_subject = ?,
+         updated_at = ? WHERE id = ? AND owner_id = ?`
+    ).bind(text,
+           body.draft_subject !== undefined
+             ? cleanText(body.draft_subject, 200) : reply.draft_subject,
+           nowIso(), id, user.id).run();
+    return json({ ok: true, replies: await listReplies(db, user),
+      message: "Answer approved. Tap Send when you are ready — nothing has been sent yet." });
+  }
+  // send
+  if (reply.status !== "approved") {
+    return fail(400, "Approve this answer first, then send.");
+  }
+  if (reply.intent === "stop" || reply.intent === "auto_reply") {
+    return fail(403, "No answer is sent for this reply.");
+  }
+  const business = { id: reply.business_id, business_key: reply.business_key,
+                     email: reply.business_email, domain: reply.domain };
+  if (await stopRowFor(db, business)) {
+    return fail(403, "This business is on the do-not-contact list, so no answer can be sent.");
+  }
+  const gmailId = cleanText(body.gmail_account_id, 80) || reply.gmail_account_id;
+  const gate = await sendGate(db, user, gmailId);
+  if (gate.failResponse) return gate.failResponse;
+  const claim = await db.prepare(
+    `UPDATE replies SET status = 'sending', updated_at = ?
+     WHERE id = ? AND owner_id = ? AND status = 'approved'`
+  ).bind(nowIso(), id, user.id).run();
+  if (!claim.meta || claim.meta.changes === 0) {
+    return fail(409, "That answer is already being sent or has been sent.");
+  }
+  const claimId = await claimSentRow(db, {
+    businessId: reply.business_id, replyId: reply.id, senderId: user.id,
+    gmailId: gate.gmail.id, kind: "reply", recipient: reply.from_email,
+    subject: reply.draft_subject, body: reply.draft_body,
+  });
+  if (!claimId) return fail(409, "That answer has already been sent.");
+  if (!(await claimDailySend(db, gate.gmail))) {
+    await failSentRow(db, claimId, "daily limit");
+    await db.prepare(
+      "UPDATE replies SET status = 'approved', updated_at = ? WHERE id = ?"
+    ).bind(nowIso(), id).run();
+    return fail(429, "That Gmail has reached today's limit. Choose another Gmail or wait until tomorrow.");
+  }
+  let result;
+  try {
+    result = await gmailSendMessage(db, env, gate.gmail, {
+      to: reply.from_email, subject: reply.draft_subject,
+      body: reply.draft_body, threadId: reply.gmail_thread_id || "" });
+  } catch (err) {
+    await failSentRow(db, claimId, err.message);
+    await releaseDailySend(db, gate.gmail);
+    await db.prepare(
+      "UPDATE replies SET status = 'approved', updated_at = ? WHERE id = ?"
+    ).bind(nowIso(), id).run();
+    return sendErrorResponse(err);
+  }
+  await finishSentRow(db, claimId, result);
+  await db.prepare(
+    "UPDATE replies SET status = 'sent', updated_at = ? WHERE id = ?"
+  ).bind(nowIso(), id).run();
+  return json({ ok: true, replies: await listReplies(db, user),
+    message: `Answer sent to ${reply.from_email} from ${gate.gmail.email}.` });
+}
+
+// ---------- reports / dashboard ----------
+
+async function countOne(db, sql, ...params) {
+  const row = await db.prepare(sql).bind(...params).first();
+  return row ? Number(row.n || 0) : 0;
+}
+
+async function reportsPayload(db, user) {
+  const totalSent = await countOne(db,
+    "SELECT COUNT(*) AS n FROM sent_emails WHERE status = 'sent'");
+  const stillTesting = totalSent < 300;
+  const members = await db.prepare(
+    `SELECT u.id, u.name, u.role, u.status,
+       (SELECT COUNT(*) FROM businesses b WHERE b.created_by = u.id) AS researched,
+       (SELECT COUNT(*) FROM drafts d WHERE d.created_by = u.id AND d.status = 'approved') AS approved,
+       (SELECT COUNT(*) FROM sent_emails s WHERE s.sender_id = u.id AND s.status = 'sent') AS sent,
+       (SELECT COUNT(*) FROM replies r WHERE r.owner_id = u.id) AS replies,
+       (SELECT COUNT(*) FROM replies r WHERE r.owner_id = u.id AND r.intent = 'interested') AS interested
+     FROM users u WHERE u.status = 'approved' ORDER BY u.created_at ASC`
+  ).all();
+  const niches = await db.prepare(
+    `SELECT b.niche,
+       COUNT(DISTINCT b.id) AS researched,
+       COUNT(DISTINCT CASE WHEN s.status = 'sent' THEN s.id END) AS sent,
+       COUNT(DISTINCT r.id) AS replies,
+       COUNT(DISTINCT CASE WHEN r.intent = 'interested' THEN r.id END) AS interested
+     FROM businesses b
+     LEFT JOIN sent_emails s ON s.business_id = b.id AND s.kind = 'first'
+     LEFT JOIN replies r ON r.business_id = b.id
+     GROUP BY b.niche ORDER BY researched DESC`
+  ).all();
+  const ideaRows = await db.prepare(
+    `SELECT i.id, i.title, i.active,
+       COUNT(DISTINCT CASE WHEN s.status = 'sent' THEN s.id END) AS sent,
+       COUNT(DISTINCT CASE WHEN r.intent = 'interested' THEN r.id END) AS interested
+     FROM ideas i
+     LEFT JOIN businesses b ON b.problem_id = i.id
+     LEFT JOIN sent_emails s ON s.business_id = b.id AND s.kind = 'first'
+     LEFT JOIN replies r ON r.business_id = b.id
+     GROUP BY i.id, i.title, i.active ORDER BY sent DESC, i.title ASC`
+  ).all();
+  const intents = await db.prepare(
+    "SELECT intent, COUNT(*) AS n FROM replies GROUP BY intent ORDER BY n DESC"
+  ).all();
+  return {
+    ok: true,
+    totals: {
+      researched: await countOne(db, "SELECT COUNT(*) AS n FROM businesses"),
+      true_detail: await countOne(db,
+        "SELECT COUNT(*) AS n FROM businesses WHERE label = 'True detail'"),
+      general: await countOne(db,
+        "SELECT COUNT(*) AS n FROM businesses WHERE label = 'General'"),
+      drafts_approved: await countOne(db,
+        "SELECT COUNT(*) AS n FROM drafts WHERE status = 'approved'"),
+      sent: totalSent,
+      first_sent: await countOne(db,
+        "SELECT COUNT(*) AS n FROM sent_emails WHERE status = 'sent' AND kind = 'first'"),
+      followups_due: await countOne(db,
+        "SELECT COUNT(*) AS n FROM follow_ups WHERE status IN ('due','approved')"),
+      followups_sent: await countOne(db,
+        "SELECT COUNT(*) AS n FROM follow_ups WHERE status = 'sent'"),
+      replies: await countOne(db, "SELECT COUNT(*) AS n FROM replies"),
+      interested: await countOne(db,
+        "SELECT COUNT(*) AS n FROM replies WHERE intent = 'interested'"),
+      stops: await countOne(db, "SELECT COUNT(*) AS n FROM do_not_contact"),
+    },
+    mine: {
+      researched: await countOne(db,
+        "SELECT COUNT(*) AS n FROM businesses WHERE created_by = ?", user.id),
+      sent: await countOne(db,
+        "SELECT COUNT(*) AS n FROM sent_emails WHERE sender_id = ? AND status = 'sent'", user.id),
+      replies: await countOne(db,
+        "SELECT COUNT(*) AS n FROM replies WHERE owner_id = ?", user.id),
+      followups_due: await countOne(db,
+        `SELECT COUNT(*) AS n FROM follow_ups
+         WHERE owner_id = ? AND status IN ('due','approved')`, user.id),
+    },
+    members: members.results,
+    niches: niches.results,
+    ideas: ideaRows.results.map((r) => ({
+      ...r,
+      status: stillTesting ? "Still testing" : "Proven by results",
+      score_boost: stillTesting || !r.sent ? 0
+        : Math.round((r.interested / r.sent) * 20),
+    })),
+    intents: intents.results,
+    still_testing: stillTesting,
+    testing_note: stillTesting
+      ? `Ideas are Still testing until about 300 real emails are sent (${totalSent} sent so far).`
+      : "300+ emails sent: ideas with more interested replies now score higher.",
+  };
+}
+
+async function dashboardPayload(db, user) {
+  const reports = await reportsPayload(db, user);
+  return {
+    ok: true,
+    totals: reports.totals,
+    mine: reports.mine,
+    pending_team: isOwner(user) ? await countOne(db,
+      "SELECT COUNT(*) AS n FROM users WHERE status = 'pending'") : 0,
+    new_replies: await countOne(db,
+      `SELECT COUNT(*) AS n FROM replies
+       WHERE owner_id = ? AND status IN ('new','needs_person')`, user.id),
+    followups_due: reports.mine.followups_due,
+    approved_ready: await countOne(db,
+      `SELECT COUNT(*) AS n FROM drafts d
+       JOIN businesses b ON b.id = d.business_id
+       WHERE d.created_by = ? AND d.status = 'approved'
+         AND b.status NOT IN ('contacted','stopped','replied')`, user.id),
+  };
+}
+
+// ---------- ideas library (DB) ----------
+
+async function ideasPayloadDb(db) {
   const groups = [];
   for (const n of NICHES) {
     let g = groups.find((x) => x.group === n.group);
     if (!g) { g = { group: n.group, niches: [] }; groups.push(g); }
     g.niches.push(n.name);
   }
+  const { results } = await db.prepare(
+    "SELECT * FROM ideas ORDER BY is_custom ASC, weight DESC, title ASC"
+  ).all();
+  const totalSent = await countOne(db,
+    "SELECT COUNT(*) AS n FROM sent_emails WHERE status = 'sent'");
   return {
     ok: true,
     niche_groups: groups,
     niche_count: NICHES.length,
     source: SOURCE_NAME,
-    ideas: IDEAS.map(({ id, title, niches, sign, cost, service, question }) =>
-      ({ id, title, niches, sign, cost, service, question,
-         status: "Still testing" })),
+    services: SERVICES,
+    ideas: results.map((r) => ({
+      id: r.id, title: r.title, niches: r.niches, sign: r.sign,
+      cost: r.cost, service: r.service, question: r.question,
+      weight: r.weight, active: !!r.active, is_custom: !!r.is_custom,
+      created_by: r.created_by,
+      status: totalSent < 300 ? "Still testing" : "Proven by results",
+    })),
   };
+}
+
+async function handleIdeaWrite(db, user, request, id) {
+  const body = await readBody(request);
+  if (!body) return fail(400, "Please send valid details.");
+  const now = nowIso();
+  if (!id) {
+    const title = cleanText(body.title, 120);
+    if (!title) return fail(400, "Please write the idea title.");
+    const newId = "custom-" + crypto.randomUUID().slice(0, 8);
+    await db.prepare(
+      `INSERT INTO ideas (id, title, niches, sign, cost, service, question,
+         weight, active, is_custom, created_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 5, 1, 1, ?, ?, ?)`
+    ).bind(newId, title, cleanText(body.niches, 80) || "all",
+           cleanText(body.sign, 500), cleanText(body.cost, 500),
+           cleanText(body.service, 200), cleanText(body.question, 500),
+           user.id, now, now).run();
+    return json({ ok: true, ...(await ideasPayloadDb(db)),
+      message: "Idea added. It is Still testing like the others." }, 201);
+  }
+  const idea = await db.prepare("SELECT * FROM ideas WHERE id = ?").bind(id).first();
+  if (!idea) return fail(404, "That idea was not found.");
+  if (!isOwner(user) && idea.created_by !== user.id) {
+    return fail(403, "Only the owner or the person who added this idea can change it.");
+  }
+  const sets = [], values = [];
+  for (const field of ["title", "niches", "sign", "cost", "service", "question"]) {
+    if (body[field] !== undefined) {
+      sets.push(field + " = ?"); values.push(cleanText(body[field], 500));
+    }
+  }
+  if (body.active !== undefined) {
+    sets.push("active = ?"); values.push(body.active ? 1 : 0);
+  }
+  if (!sets.length) return fail(400, "Nothing to change.");
+  sets.push("updated_at = ?"); values.push(now, id);
+  await db.prepare(`UPDATE ideas SET ${sets.join(", ")} WHERE id = ?`)
+    .bind(...values).run();
+  return json({ ok: true, ...(await ideasPayloadDb(db)), message: "Idea saved." });
+}
+
+// ---------- free check + test the AI ----------
+
+async function handleFreeCheck(db, user, request) {
+  const body = await readBody(request) || {};
+  let url = cleanText(body.url, 300);
+  if (url && !/^https?:\/\//i.test(url)) url = "https://" + url;
+  if (!url || !isPublicHttpUrl(url)) {
+    return fail(400, "Please write a real public website address, like example.com.");
+  }
+  const name = cleanText(body.name, 120) || domainOf(url);
+  const candidate = { name, website: url, city: cleanText(body.city, 120) };
+  const checks = await researchWebsite(candidate);
+  const { problemId, found } = pickProblem(candidate, checks,
+    { booking: true }, "any");
+  const checkedAt = nowIso();
+  const findings = (found.length ? found : ["general"]).map((id) => {
+    const idea = ideaById(id);
+    const proof = proofFor(id, candidate, checks, checkedAt);
+    return { id, title: idea.title, proof: proof.proof, page: proof.page,
+             cost: idea.cost, service: idea.service, question: idea.question };
+  });
+  const first = findings[0];
+  const reportText = [
+    `Free website check for ${name}`,
+    `Website: ${url}`,
+    `Checked: ${checkedAt.slice(0, 10)}`,
+    "",
+    "What we found:",
+    ...findings.map((f) => `- ${f.title}: ${f.proof}`),
+    "",
+    `What it may cost: ${first.cost}`,
+    `Fix this first: ${first.service}.`,
+    `One question: ${first.question}`,
+    "",
+    "This check is free, and we won't bill you for it. " +
+    "If you want us to do any work after that, we agree on it first.",
+  ].join("\n");
+  return json({ ok: true, name, url, checked_at: checkedAt,
+    website_opens: checks.websiteOpens, title: checks.title,
+    description: checks.description, findings,
+    fix_first: first.service, report_text: reportText });
+}
+
+async function handleTestAi(db, env, user, request) {
+  const body = await readBody(request) || {};
+  const nicheLabel = cleanText(body.niche, 80) || "Restaurants";
+  const problemId = ideaById(cleanText(body.problem_id, 60)).id;
+  const settings = await getSettings(db);
+  const lessonRows = await db.prepare(
+    "SELECT lesson FROM ai_lessons WHERE active = 1 ORDER BY created_at ASC").all();
+  const b = {
+    name: cleanText(body.business_name, 120) || "Sample Business",
+    city: cleanText(body.city, 120) || "Lagos",
+    nicheLabel,
+    label: problemId === "general" ? "General" : "True detail",
+    problemId,
+    problemProof: cleanText(body.detail, 800) ||
+      ideaById(problemId).sign,
+    businessKey: "test:" + nicheLabel + ":" + problemId + ":" +
+      cleanText(body.business_name, 60),
+    websiteTitle: cleanText(body.website_title, 160),
+    websiteDescription: cleanText(body.facts, 300),
+    copyrightYear: null,
+  };
+  const draft = await composeDraft(env, b, user, settings,
+    lessonRows.results.map((r) => r.lesson));
+  return json({ ok: true, test: true,
+    message: "Test only — nothing was saved and nothing was sent.",
+    subject: draft.subject, body: draft.body,
+    label: b.label, problem_title: ideaById(problemId).title });
+}
+
+// ---------- feedback / lessons / account ----------
+
+async function listFeedback(db, user) {
+  const { results } = isOwner(user)
+    ? await db.prepare(
+        `SELECT f.*, u.name AS author_name FROM feedback f
+         JOIN users u ON u.id = f.created_by
+         ORDER BY f.status ASC, f.created_at DESC LIMIT 200`).all()
+    : await db.prepare(
+        `SELECT f.*, u.name AS author_name FROM feedback f
+         JOIN users u ON u.id = f.created_by
+         WHERE f.created_by = ? ORDER BY f.created_at DESC LIMIT 100`
+      ).bind(user.id).all();
+  return results.map((r) => ({
+    id: r.id, message: r.message, status: r.status,
+    author_name: r.author_name, created_at: r.created_at,
+    mine: r.created_by === user.id,
+  }));
+}
+
+async function listLessons(db) {
+  const { results } = await db.prepare(
+    "SELECT * FROM ai_lessons ORDER BY created_at DESC LIMIT 100").all();
+  return results.map((r) => ({
+    id: r.id, lesson: r.lesson, active: !!r.active,
+    created_at: r.created_at,
+  }));
+}
+
+async function setPassword(db, userId, password, mustChange) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const hash = await hashPassword(password, salt, PBKDF2_ITERATIONS);
+  await db.prepare(
+    `UPDATE users SET password_hash = ?, password_salt = ?,
+       password_iterations = ?, must_change_password = ?, updated_at = ?
+     WHERE id = ?`
+  ).bind(bytesToBase64(hash), bytesToBase64(salt), PBKDF2_ITERATIONS,
+         mustChange ? 1 : 0, nowIso(), userId).run();
+}
+
+async function scheduledWork(env) {
+  if (!env.DB) return;
+  const db = env.DB;
+  await ensureSchema(db);
+  await prepareFollowUps(db);
+  await checkAllReplies(db, env, null);
 }
 
 async function handleApi(request, env, url) {
   if (url.pathname === "/api/health") {
-    return json({ ok: true, app: "resultora", step: "4-research",
+    return json({ ok: true, app: "resultora", step: "complete",
       realSendingDefault: false, gmailSetup: !!googleConfig(env),
       aiSetup: !!(env.AI && typeof env.AI.run === "function"),
       researchSource: SOURCE_NAME });
@@ -2120,16 +3495,31 @@ async function handleApi(request, env, url) {
   const knownPath =
     ["/api/me", "/api/team", "/api/gmail-accounts", "/api/do-not-contact", "/api/settings",
      "/api/gmail/connect", "/api/gmail/callback",
-     "/api/ideas", "/api/businesses", "/api/research/run"]
+     "/api/ideas", "/api/businesses", "/api/research/run",
+     "/api/dashboard", "/api/reports", "/api/follow-ups",
+     "/api/replies", "/api/replies/check", "/api/free-check",
+     "/api/test-ai", "/api/feedback", "/api/lessons",
+     "/api/me/password", "/api/me/sessions", "/api/me/logout-everywhere"]
       .includes(path) ||
-    /^\/api\/drafts\/[^/]+(\/(approve|reject))?$/.test(path) ||
-    /^\/api\/team\/[^/]+\/(approve|reject|remove)$/.test(path) ||
+    /^\/api\/drafts\/[^/]+(\/(approve|reject|send))?$/.test(path) ||
+    /^\/api\/follow-ups\/[^/]+\/(approve|reject|send)$/.test(path) ||
+    /^\/api\/follow-ups\/[^/]+$/.test(path) ||
+    /^\/api\/replies\/[^/]+\/(approve|reject|send)$/.test(path) ||
+    /^\/api\/replies\/[^/]+$/.test(path) ||
+    /^\/api\/ideas\/[^/]+$/.test(path) ||
+    /^\/api\/feedback\/[^/]+\/done$/.test(path) ||
+    /^\/api\/lessons\/[^/]+\/(undo|restore)$/.test(path) ||
+    /^\/api\/team\/[^/]+\/(approve|reject|remove|reset-password)$/.test(path) ||
     /^\/api\/gmail-accounts\/[^/]+$/.test(path) ||
     /^\/api\/gmail-accounts\/[^/]+\/(disconnect|test)$/.test(path);
   if (!knownPath) return fail(404, "Not built yet.");
 
   const user = await currentUser(db, request);
   if (!user) return fail(401, "Please log in first.");
+  if (user.must_change_password &&
+      !["/api/me", "/api/me/password"].includes(path)) {
+    return fail(403, "Please change your temporary password first.");
+  }
 
   // Gmail connect: approved members only, strictly their own Gmails.
   if (path === "/api/gmail/connect" || path === "/api/gmail/callback" ||
@@ -2151,21 +3541,128 @@ async function handleApi(request, env, url) {
     return fail(405, "That action is not allowed.");
   }
 
-  // Step 4 research: approved members only. Businesses are
-  // team-visible (so two members never email the same business);
-  // drafts belong to their creator.
-  if (path === "/api/ideas" || path === "/api/businesses" ||
-      path === "/api/research/run" ||
-      /^\/api\/drafts\/[^/]+(\/(approve|reject))?$/.test(path)) {
+  // Approved-member features. Businesses are team-visible (so
+  // two members never email the same business); drafts,
+  // follow-ups, replies and Gmails belong to their creator.
+  const approvedPaths = ["/api/ideas", "/api/businesses", "/api/research/run",
+    "/api/dashboard", "/api/reports", "/api/follow-ups", "/api/replies",
+    "/api/replies/check", "/api/free-check", "/api/test-ai",
+    "/api/feedback", "/api/lessons"];
+  if (approvedPaths.includes(path) ||
+      /^\/api\/(drafts|follow-ups|replies|ideas|feedback|lessons)\/[^/]+(\/(approve|reject|send|done|undo|restore))?$/.test(path)) {
     if (!isApproved(user)) return fail(403, "The owner must approve you first.");
-    if (path === "/api/ideas" && method === "GET") return json(ideasPayload());
+    if (path === "/api/dashboard" && method === "GET") {
+      return json(await dashboardPayload(db, user));
+    }
+    if (path === "/api/reports" && method === "GET") {
+      return json(await reportsPayload(db, user));
+    }
+    if (path === "/api/follow-ups" && method === "GET") {
+      await prepareFollowUps(db);
+      return json({ ok: true, follow_ups: await listFollowUps(db, user) });
+    }
+    if (path === "/api/replies" && method === "GET") {
+      return json({ ok: true, replies: await listReplies(db, user) });
+    }
+    if (path === "/api/replies/check" && method === "POST") {
+      const result = await checkAllReplies(db, env, user.id);
+      await prepareFollowUps(db);
+      return json({ ok: true, ...result,
+        replies: await listReplies(db, user),
+        follow_ups: await listFollowUps(db, user),
+        message: result.found
+          ? `Found ${result.found} new repl${result.found === 1 ? "y" : "ies"}.`
+          : "No new replies. Reply reading works for Gmails where you tapped Enable reply reading." });
+    }
+    if (path === "/api/free-check" && method === "POST") {
+      return handleFreeCheck(db, user, request);
+    }
+    if (path === "/api/test-ai" && method === "POST") {
+      return handleTestAi(db, env, user, request);
+    }
+    if (path === "/api/feedback" && method === "GET") {
+      return json({ ok: true, feedback: await listFeedback(db, user) });
+    }
+    if (path === "/api/feedback" && method === "POST") {
+      const body = await readBody(request) || {};
+      const message = cleanText(body.message, 2000);
+      if (!message) return fail(400, "Please write your feedback first.");
+      await db.prepare(
+        `INSERT INTO feedback (id, created_by, message, status, created_at, updated_at)
+         VALUES (?, ?, ?, 'open', ?, ?)`
+      ).bind(crypto.randomUUID(), user.id, message, nowIso(), nowIso()).run();
+      return json({ ok: true, feedback: await listFeedback(db, user),
+        message: "Thank you. Your feedback was saved for the owner." }, 201);
+    }
+    const feedbackDone = path.match(/^\/api\/feedback\/([^/]+)\/done$/);
+    if (feedbackDone && method === "POST") {
+      if (!isOwner(user)) return fail(403, "Only the owner can mark feedback done.");
+      await db.prepare(
+        "UPDATE feedback SET status = 'done', updated_at = ? WHERE id = ?"
+      ).bind(nowIso(), decodeURIComponent(feedbackDone[1])).run();
+      return json({ ok: true, feedback: await listFeedback(db, user) });
+    }
+    if (path === "/api/lessons" && method === "GET") {
+      return json({ ok: true, lessons: await listLessons(db) });
+    }
+    if (path === "/api/lessons" && method === "POST") {
+      if (!isOwner(user)) return fail(403, "Only the owner can approve AI lessons.");
+      const body = await readBody(request) || {};
+      const lesson = cleanText(body.lesson, 500);
+      if (!lesson) return fail(400, "Please write the lesson first.");
+      await db.prepare(
+        `INSERT INTO ai_lessons (id, lesson, active, created_by, created_at, updated_at)
+         VALUES (?, ?, 1, ?, ?, ?)`
+      ).bind(crypto.randomUUID(), lesson, user.id, nowIso(), nowIso()).run();
+      return json({ ok: true, lessons: await listLessons(db),
+        message: "Lesson saved. The AI will follow it in new drafts." }, 201);
+    }
+    const lessonAction = path.match(/^\/api\/lessons\/([^/]+)\/(undo|restore)$/);
+    if (lessonAction && method === "POST") {
+      if (!isOwner(user)) return fail(403, "Only the owner can change AI lessons.");
+      await db.prepare(
+        "UPDATE ai_lessons SET active = ?, updated_at = ? WHERE id = ?"
+      ).bind(lessonAction[2] === "undo" ? 0 : 1, nowIso(),
+             decodeURIComponent(lessonAction[1])).run();
+      return json({ ok: true, lessons: await listLessons(db) });
+    }
+    if (path === "/api/ideas" && method === "GET") {
+      return json(await ideasPayloadDb(db));
+    }
+    if (path === "/api/ideas" && method === "POST") {
+      return handleIdeaWrite(db, user, request, null);
+    }
+    const ideaPatch = path.match(/^\/api\/ideas\/([^/]+)$/);
+    if (ideaPatch && method === "PATCH") {
+      return handleIdeaWrite(db, user, request, decodeURIComponent(ideaPatch[1]));
+    }
+    const followAction = path.match(/^\/api\/follow-ups\/([^/]+)(?:\/(approve|reject|send))?$/);
+    if (followAction) {
+      const fid = decodeURIComponent(followAction[1]);
+      if (!followAction[2] && method === "PATCH") {
+        return handleFollowUpAction(db, env, user, request, fid, "patch");
+      }
+      if (followAction[2] && method === "POST") {
+        return handleFollowUpAction(db, env, user, request, fid, followAction[2]);
+      }
+    }
+    const replyAction = path.match(/^\/api\/replies\/([^/]+)(?:\/(approve|reject|send))?$/);
+    if (replyAction && path !== "/api/replies/check") {
+      const rid = decodeURIComponent(replyAction[1]);
+      if (!replyAction[2] && method === "PATCH") {
+        return handleReplyAction(db, env, user, request, rid, "patch");
+      }
+      if (replyAction[2] && method === "POST") {
+        return handleReplyAction(db, env, user, request, rid, replyAction[2]);
+      }
+    }
     if (path === "/api/businesses" && method === "GET") {
       return json({ ok: true, ...(await listBusinesses(db, user)) });
     }
     if (path === "/api/research/run" && method === "POST") {
       return handleResearchRun(db, env, user, request);
     }
-    const draftAction = path.match(/^\/api\/drafts\/([^/]+)(?:\/(approve|reject))?$/);
+    const draftAction = path.match(/^\/api\/drafts\/([^/]+)(?:\/(approve|reject|send))?$/);
     if (draftAction) {
       const id = decodeURIComponent(draftAction[1]);
       if (!draftAction[2] && method === "PATCH") {
@@ -2176,6 +3673,9 @@ async function handleApi(request, env, url) {
       }
       if (draftAction[2] === "reject" && method === "POST") {
         return handleDraftReject(db, user, id);
+      }
+      if (draftAction[2] === "send" && method === "POST") {
+        return handleDraftSend(db, env, user, request, id);
       }
     }
     return fail(405, "That action is not allowed.");
@@ -2197,6 +3697,41 @@ async function handleApi(request, env, url) {
     return json({ ok: true, profile: publicProfile(fresh) });
   }
 
+  if (path === "/api/me/password" && method === "POST") {
+    const body = await readBody(request) || {};
+    const current = String(body.current_password ?? "");
+    const next = String(body.new_password ?? "");
+    if (next.length < 8 || next.length > 200) {
+      return fail(400, "Please use a new password with at least 8 characters.");
+    }
+    if (!(await verifyPassword(current, user))) {
+      return fail(401, "Your current password does not match. Please check and try again.");
+    }
+    await setPassword(db, user.id, next, false);
+    const tokenHash = await sha256Hex(readSessionToken(request) || "");
+    await db.prepare(
+      "DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?"
+    ).bind(user.id, tokenHash).run();
+    return json({ ok: true, message: "Password changed. Other logins were signed out." });
+  }
+  if (path === "/api/me/sessions" && method === "GET") {
+    const tokenHash = await sha256Hex(readSessionToken(request) || "");
+    const { results } = await db.prepare(
+      `SELECT token_hash, created_at, expires_at FROM sessions
+       WHERE user_id = ? AND expires_at > ? ORDER BY created_at DESC`
+    ).bind(user.id, nowIso()).all();
+    return json({ ok: true, sessions: results.map((r) => ({
+      created_at: r.created_at, expires_at: r.expires_at,
+      current: r.token_hash === tokenHash })) });
+  }
+  if (path === "/api/me/logout-everywhere" && method === "POST") {
+    const tokenHash = await sha256Hex(readSessionToken(request) || "");
+    await db.prepare(
+      "DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?"
+    ).bind(user.id, tokenHash).run();
+    return json({ ok: true, message: "All other logins were signed out." });
+  }
+
   if (path === "/api/team" && method === "GET") {
     if (!isApproved(user)) {
       // Pending/rejected people get only their own profile.
@@ -2208,7 +3743,7 @@ async function handleApi(request, env, url) {
     return json({ ok: true, team: results.map(publicProfile) });
   }
 
-  const teamAction = path.match(/^\/api\/team\/([^/]+)\/(approve|reject|remove)$/);
+  const teamAction = path.match(/^\/api\/team\/([^/]+)\/(approve|reject|remove|reset-password)$/);
   if (teamAction && method === "POST") {
     if (!isOwner(user)) return fail(403, "Only the owner can do that.");
     const targetId = decodeURIComponent(teamAction[1]);
@@ -2217,6 +3752,20 @@ async function handleApi(request, env, url) {
     if (!target) return fail(404, "That person was not found.");
     if (target.role === "owner" && action !== "approve") {
       return fail(403, "The owner cannot be removed or rejected.");
+    }
+    if (action === "reset-password") {
+      if (target.role === "owner") {
+        return fail(403, "Change your own password on the Settings page.");
+      }
+      const body = await readBody(request) || {};
+      const temporary = String(body.temporary_password ?? "");
+      if (temporary.length < 8 || temporary.length > 200) {
+        return fail(400, "Please give a temporary password with at least 8 characters.");
+      }
+      await setPassword(db, targetId, temporary, true);
+      await db.prepare("DELETE FROM sessions WHERE user_id = ?").bind(targetId).run();
+      return json({ ok: true,
+        message: "Temporary password set. Give it to them safely; they must change it when they log in." });
     }
     if (action === "remove") {
       await db.prepare("DELETE FROM users WHERE id = ? AND role <> 'owner'")
@@ -2255,7 +3804,7 @@ async function handleApi(request, env, url) {
       return fail(400, "Warm-up day must be from 0 to 21.");
     }
     // Nobody can fake a connected Gmail through the API; connecting
-    // happens on Google's page in a later step.
+    // happens on Google's page.
     const status = body.status === undefined ? "not_connected" : String(body.status);
     if (!["not_connected", "paused", "disconnected"].includes(status)) {
       return fail(400, "A Gmail can only become connected by signing in on Google's page.");
@@ -2371,6 +3920,11 @@ async function handleApi(request, env, url) {
   }
   // No PATCH/DELETE for do-not-contact: a stop is permanent.
 
+  if (path === "/api/settings" && method === "GET") {
+    if (!isApproved(user)) return fail(403, "The owner must approve you first.");
+    return json({ ok: true, settings: publicSettings(await getSettings(db)),
+      services: SERVICES, lessons: await listLessons(db) });
+  }
   if (path === "/api/settings" && method === "PATCH") {
     if (!isOwner(user)) return fail(403, "Only the owner can change these settings.");
     const body = await readBody(request);
@@ -2405,7 +3959,11 @@ async function handleApi(request, env, url) {
     const known = ["/api/signup", "/api/login", "/api/logout", "/api/me", "/api/team",
       "/api/gmail-accounts", "/api/do-not-contact", "/api/settings",
       "/api/gmail/connect", "/api/gmail/callback",
-      "/api/ideas", "/api/businesses", "/api/research/run"];
+      "/api/ideas", "/api/businesses", "/api/research/run",
+      "/api/dashboard", "/api/reports", "/api/follow-ups", "/api/replies",
+      "/api/replies/check", "/api/free-check", "/api/test-ai",
+      "/api/feedback", "/api/lessons", "/api/me/password",
+      "/api/me/sessions", "/api/me/logout-everywhere"];
     if (known.includes(path) || teamAction || gmailPatch ||
         /^\/api\/gmail-accounts\/[^/]+\/(disconnect|test)$/.test(path)) {
       return fail(405, "That action is not allowed.");
@@ -2441,5 +3999,11 @@ export default {
     // team link works as a single-page app.
     const assetResponse = await env.ASSETS.fetch(request);
     return withHeaders(assetResponse);
+  },
+  // Cron (every 5 minutes): prepare due follow-up drafts and
+  // check replies for Gmails with reply reading enabled.
+  // This NEVER sends email; a person approves and taps Send.
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(scheduledWork(env));
   },
 };

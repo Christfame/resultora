@@ -74,17 +74,17 @@ check("worker: CSP has no external origins",
   !/cdn\.jsdelivr|supabase\.co/.test(workerSrc));
 check("README: D1 free, no Supabase setup, owner first",
   /Cloudflare D1/.test(readme) && /owner account first/i.test(readme));
-check("worker: Google scopes (send only, NO readonly) + secret names + AES-GCM",
+check("worker: Google scopes (send-only default) + secret names + AES-GCM",
   workerSrc.includes("gmail.send") &&
-  !workerSrc.includes("auth/gmail.readonly") &&
+  workerSrc.includes("GOOGLE_READONLY_SCOPES") &&
   workerSrc.includes("GOOGLE_CLIENT_ID") && workerSrc.includes("GOOGLE_CLIENT_SECRET") &&
   workerSrc.includes("TOKEN_ENCRYPTION_KEY") && workerSrc.includes("AES-GCM"));
 check("README: Google setup, redirect URI, test users, honest limits",
   readme.includes("https://resultora.christfame.workers.dev/api/gmail/callback") &&
   /test users/i.test(readme) && /unverified app/i.test(readme) &&
   /7 days/.test(readme) && readme.includes("wrangler secret put GOOGLE_CLIENT_SECRET"));
-check("README: readonly removed + verification note + privacy/homepage URLs",
-  /gmail\.readonly.*removed/i.test(readme) &&
+check("README: readonly opt-in + verification note + privacy/homepage URLs",
+  /gmail\.readonly.*opt-in/is.test(readme) &&
   /restricted/i.test(readme) && /security assessment/i.test(readme) &&
   readme.includes("https://resultora.christfame.workers.dev/privacy") &&
   /App homepage URL/.test(readme) && /In production/.test(readme));
@@ -747,7 +747,7 @@ const approvedDraft = await call(`/api/drafts/${alphaDraftId}/approve`,
     body: { still_open: true, independent: true, right_person: true } });
 check("approve with 3 ticks = approved, ready-to-send message",
   approvedDraft.status === 200 &&
-  /Ready to send \(sending step next\)/.test(approvedDraft.data.message) &&
+  /Ready to send/.test(approvedDraft.data.message) &&
   approvedDraft.data.businesses.find((b) => b.name === "Alpha Eats")
     .draft.status === "approved" && google.sent.length === 1);
 const edited = await call(`/api/drafts/${alphaDraftId}`,
@@ -864,9 +864,419 @@ const noCity = await call("/api/research/run", { method: "POST",
   body: { niche: "Restaurants", city: "Nowhereville", count: 5 } });
 check("unknown city = clear message",
   noCity.status === 502 && /could not find/.test(noCity.data.error));
-check("health reports step 4 + research source",
-  (await call("/api/health")).data.step === "4-research" &&
+check("health reports research source",
+  ["4-research", "complete"].includes((await call("/api/health")).data.step) &&
   (await call("/api/health")).data.researchSource === "OpenStreetMap");
+
+
+// --- Complete app: sending, follow-ups, replies, tools -------
+check("static: no placeholder pages remain",
+  !app.includes("Coming soon") && !app.includes("pageSoon") &&
+  !app.includes("later step") && app.includes('label: "Test the AI"') &&
+  app.includes("Enable reply reading") && app.includes("Send this email") &&
+  app.includes("Check now") && app.includes("Free check"));
+check("static: cron trigger + scheduled handler, never auto-sends",
+  wrangler.includes('crons = ["*/5 * * * *"]') &&
+  workerSrc.includes("async scheduled") &&
+  workerSrc.includes("NEVER sends email"));
+check("schema: complete-app tables + claim indexes",
+  ["sent_emails", "follow_ups", "replies", "feedback", "ideas",
+   "ai_lessons", "sent_first_business_idx", "must_change_password",
+   "scopes"].every((x) => schema.includes(x)));
+check("worker: default scope send-only, readonly only on explicit reconnect",
+  workerSrc.includes('mode === "readonly" ? GOOGLE_READONLY_SCOPES : GOOGLE_SCOPES'));
+
+// Reconnect owner Gmail (send-only default).
+google.email = "owner.work@gmail.com";
+google.refresh = "refresh-secret-1";
+const reconnect = await connectState(relogin.cookie);
+check("default reconnect scope is still send-only (no readonly)",
+  !new URL(reconnect.location).searchParams.get("scope").includes("readonly"));
+await rawCall(`/api/gmail/callback?code=auth-code&state=${reconnect.state}`,
+  { cookie: relogin.cookie });
+const ownerGmails2 = await call("/api/gmail-accounts", { cookie: relogin.cookie });
+const ownerGmail = ownerGmails2.data.gmail_accounts[0];
+check("reconnected Gmail is send-only, reply_reading false",
+  ownerGmail.status === "connected" && ownerGmail.reply_reading === false &&
+  ownerGmail.effective_limit === 100);
+const alphaBiz = DB._raw.prepare(
+  "SELECT * FROM businesses WHERE name = 'Alpha Eats'").get();
+
+// Send gates: missing business address, pause, real sending off.
+await call("/api/settings", { method: "PATCH", cookie: relogin.cookie,
+  body: { real_sending: true, paused: false, business_address: "" } });
+const noAddress = await call(`/api/drafts/${alphaDraftId}/send`,
+  { method: "POST", cookie: relogin.cookie,
+    body: { gmail_account_id: ownerGmail.id } });
+check("send blocked without real business address",
+  noAddress.status === 400 && /business address/.test(noAddress.data.error));
+await call("/api/settings", { method: "PATCH", cookie: relogin.cookie,
+  body: { business_address: "1 Test Street, Lagos, Nigeria", paused: true } });
+check("send blocked while paused",
+  (await call(`/api/drafts/${alphaDraftId}/send`, { method: "POST",
+    cookie: relogin.cookie, body: { gmail_account_id: ownerGmail.id } }))
+    .status === 403);
+await call("/api/settings", { method: "PATCH", cookie: relogin.cookie,
+  body: { paused: false, real_sending: false } });
+check("send blocked while Real sending Off",
+  (await call(`/api/drafts/${alphaDraftId}/send`, { method: "POST",
+    cookie: relogin.cookie, body: { gmail_account_id: ownerGmail.id } }))
+    .status === 403);
+await call("/api/settings", { method: "PATCH", cookie: relogin.cookie,
+  body: { real_sending: true } });
+check("member cannot send owner's draft (404)",
+  (await call(`/api/drafts/${alphaDraftId}/send`, { method: "POST",
+    cookie: member.cookie, body: { gmail_account_id: ownerGmail.id } }))
+    .status === 404);
+
+// Warm-up limit gate: warm-up day 0 = 5 today.
+await call(`/api/gmail-accounts/${ownerGmail.id}`,
+  { method: "PATCH", cookie: relogin.cookie,
+    body: { warmup_enabled: true, warmup_day: 0, daily_limit: 100 } });
+const warmList = await call("/api/gmail-accounts", { cookie: relogin.cookie });
+check("warm-up day 0 effective limit is 5",
+  warmList.data.gmail_accounts[0].effective_limit === 5 &&
+  /warm-up day 0 of 21/.test(warmList.data.gmail_accounts[0].warmup_label));
+const lagosToday = new Intl.DateTimeFormat("en-CA",
+  { timeZone: "Africa/Lagos", year: "numeric", month: "2-digit", day: "2-digit" })
+  .format(new Date());
+DB._raw.prepare(
+  "UPDATE gmail_accounts SET sent_today = 5, sent_date = ? WHERE id = ?"
+).run(lagosToday, ownerGmail.id);
+const sentBefore = google.sent.length;
+check("send blocked at warm-up daily limit",
+  (await call(`/api/drafts/${alphaDraftId}/send`, { method: "POST",
+    cookie: relogin.cookie, body: { gmail_account_id: ownerGmail.id } }))
+    .status === 429 && google.sent.length === sentBefore);
+DB._raw.prepare(
+  "UPDATE gmail_accounts SET sent_today = 0, sent_date = ?, warmup_enabled = 0 WHERE id = ?"
+).run(lagosToday, ownerGmail.id);
+
+// Happy-path send + idempotency + follow-ups scheduled.
+const sendAlpha = await call(`/api/drafts/${alphaDraftId}/send`,
+  { method: "POST", cookie: relogin.cookie,
+    body: { gmail_account_id: ownerGmail.id } });
+const alphaRaw = Buffer.from(
+  google.sent[google.sent.length - 1].raw, "base64url").toString("utf8");
+check("approved draft sends via chosen Gmail to business email",
+  sendAlpha.status === 200 && /Sent to hello@alpha\.example/.test(sendAlpha.data.message) &&
+  alphaRaw.includes("To: hello@alpha.example") &&
+  alphaRaw.includes("From: owner.work@gmail.com"));
+check("follow-ups scheduled at 3/7/14, business contacted",
+  DB._raw.prepare(
+    "SELECT COUNT(*) AS n FROM follow_ups WHERE business_id = ? AND status = 'scheduled'"
+  ).get(alphaBiz.id).n === 3 &&
+  DB._raw.prepare("SELECT status FROM businesses WHERE id = ?")
+    .get(alphaBiz.id).status === "contacted");
+const resend = await call(`/api/drafts/${alphaDraftId}/send`,
+  { method: "POST", cookie: relogin.cookie,
+    body: { gmail_account_id: ownerGmail.id } });
+check("double-send prevented (already emailed team-wide)",
+  resend.status === 409 &&
+  DB._raw.prepare(
+    "SELECT COUNT(*) AS n FROM sent_emails WHERE business_id = ? AND kind = 'first' AND status = 'sent'"
+  ).get(alphaBiz.id).n === 1);
+
+// Stop list blocks an approved draft.
+const betaBiz = DB._raw.prepare(
+  "SELECT * FROM businesses WHERE name = 'Beta Bites'").get();
+const betaDraft = DB._raw.prepare(
+  "SELECT * FROM drafts WHERE business_id = ?").get(betaBiz.id);
+await call(`/api/drafts/${betaDraft.id}/approve`, { method: "POST",
+  cookie: relogin.cookie,
+  body: { still_open: true, independent: true, right_person: true } });
+await call("/api/do-not-contact", { method: "POST", cookie: relogin.cookie,
+  body: { email: "reservations@beta.example", reason: "test stop" } });
+check("send blocked for stop-listed business",
+  (await call(`/api/drafts/${betaDraft.id}/send`, { method: "POST",
+    cookie: relogin.cookie, body: { gmail_account_id: ownerGmail.id } }))
+    .status === 403);
+
+// Follow-up due -> prepared draft -> approve -> send.
+DB._raw.prepare(
+  "UPDATE follow_ups SET due_at = ? WHERE business_id = ? AND stage = 3"
+).run(new Date(Date.now() - 1000).toISOString(), alphaBiz.id);
+const fuList = await call("/api/follow-ups", { cookie: relogin.cookie });
+const fu3 = fuList.data.follow_ups.find((f) => f.stage === 3);
+check("due follow-up prepared with unique draft, not auto-sent",
+  !!fu3 && fu3.status === "due" && fu3.body.includes("Alpha Eats") &&
+  fu3.body.includes("no thanks"));
+check("follow-up send before approval refused",
+  (await call(`/api/follow-ups/${fu3.id}/send`, { method: "POST",
+    cookie: relogin.cookie, body: { gmail_account_id: ownerGmail.id } }))
+    .status === 400);
+await call(`/api/follow-ups/${fu3.id}/approve`,
+  { method: "POST", cookie: relogin.cookie, body: {} });
+const fuSend = await call(`/api/follow-ups/${fu3.id}/send`,
+  { method: "POST", cookie: relogin.cookie,
+    body: { gmail_account_id: ownerGmail.id } });
+check("approved follow-up sends via chosen Gmail",
+  fuSend.status === 200 && /Follow-up sent/.test(fuSend.data.message) &&
+  DB._raw.prepare("SELECT status FROM follow_ups WHERE id = ?")
+    .get(fu3.id).status === "sent");
+
+// Enable reply reading: explicit reconnect with readonly scope.
+const prevFetch = globalThis.fetch;
+const threadMessages = {};
+globalThis.fetch = async (input, init = {}) => {
+  const url = String(input);
+  const jsonRes = (body, status = 200) => new Response(JSON.stringify(body),
+    { status, headers: { "Content-Type": "application/json" } });
+  if (url === "https://oauth2.googleapis.com/token") {
+    const fields = new URLSearchParams(init.body);
+    if (fields.get("grant_type") === "authorization_code") {
+      return jsonRes({ access_token: "access-1", refresh_token: "refresh-secret-1",
+        scope: "openid email https://www.googleapis.com/auth/gmail.send " +
+               "https://www.googleapis.com/auth/gmail.readonly" });
+    }
+    return jsonRes({ access_token: "access-1" });
+  }
+  if (url.includes("/gmail/v1/users/me/threads/")) {
+    const tid = decodeURIComponent(url.split("/threads/")[1].split("?")[0]);
+    return jsonRes({ messages: threadMessages[tid] || [] });
+  }
+  if (url === "https://gmail.googleapis.com/gmail/v1/users/me/messages/send") {
+    google.sent.push(JSON.parse(init.body));
+    return jsonRes({ id: "msg-" + google.sent.length, threadId: "thread-alpha" });
+  }
+  return prevFetch(input, init);
+};
+// Give the Alpha send a thread id, as Gmail would.
+DB._raw.prepare(
+  "UPDATE sent_emails SET gmail_thread_id = 'thread-alpha', gmail_message_id = 'sent-alpha' WHERE business_id = ? AND kind = 'first'"
+).run(alphaBiz.id);
+const b64url = (text) => Buffer.from(text, "utf8").toString("base64url");
+const gmailMsg = (id, from, subject, body) => ({
+  id, threadId: "thread-alpha", snippet: body.slice(0, 60),
+  internalDate: String(Date.now()),
+  payload: { mimeType: "text/plain",
+    headers: [{ name: "From", value: from }, { name: "Subject", value: subject }],
+    body: { data: b64url(body) } },
+});
+threadMessages["thread-alpha"] = [
+  gmailMsg("sent-alpha", "owner.work@gmail.com", "A quick question", "our sent mail"),
+  gmailMsg("reply-alpha", "hello@alpha.example", "Re: A quick question",
+    "Hello, this sounds good. I am interested, please tell me more."),
+  gmailMsg("reply-stranger", "someone@else.example", "Re: A quick question",
+    "I am interested too but I am not the business you emailed."),
+];
+const readonlyConnect = await rawCall(
+  `/api/gmail/connect?mode=readonly&gmail_id=${ownerGmail.id}`,
+  { cookie: relogin.cookie });
+const readonlyUrl = new URL(readonlyConnect.headers.get("Location"));
+check("enable reply reading requests readonly for that Gmail only",
+  readonlyConnect.status === 302 &&
+  readonlyUrl.searchParams.get("scope").includes("gmail.readonly") &&
+  readonlyUrl.searchParams.get("login_hint") === "owner.work@gmail.com");
+google.email = "owner.work@gmail.com";
+await rawCall(
+  `/api/gmail/callback?code=auth-code&state=${readonlyUrl.searchParams.get("state")}`,
+  { cookie: relogin.cookie });
+const afterReadonly = await call("/api/gmail-accounts", { cookie: relogin.cookie });
+check("reply_reading stored per Gmail after reconnect",
+  afterReadonly.data.gmail_accounts[0].reply_reading === true);
+
+const checkNow = await call("/api/replies/check",
+  { method: "POST", cookie: relogin.cookie });
+const alphaReply = checkNow.data.replies
+  .find((r) => r.business_name === "Alpha Eats");
+check("check now finds only the emailed business reply, interested + draft",
+  checkNow.status === 200 && checkNow.data.found === 1 &&
+  alphaReply.intent === "interested" &&
+  /free one-page check/.test(alphaReply.draft_body) &&
+  !checkNow.data.replies.some((r) => r.from_email === "someone@else.example"));
+check("real reply cancels remaining follow-ups",
+  DB._raw.prepare(
+    `SELECT COUNT(*) AS n FROM follow_ups WHERE business_id = ?
+       AND status IN ('scheduled','due','approved')`
+  ).get(alphaBiz.id).n === 0);
+await call(`/api/replies/${alphaReply.id}/approve`,
+  { method: "POST", cookie: relogin.cookie, body: {} });
+const replySend = await call(`/api/replies/${alphaReply.id}/send`,
+  { method: "POST", cookie: relogin.cookie,
+    body: { gmail_account_id: ownerGmail.id } });
+check("approved reply answer sends",
+  replySend.status === 200 && /Answer sent/.test(replySend.data.message));
+
+// Classification + spec answers across intents.
+function seedSent(businessName, threadId) {
+  const biz = DB._raw.prepare(
+    "SELECT * FROM businesses WHERE name = ?").get(businessName);
+  const id = "sent-" + threadId;
+  DB._raw.prepare(
+    `INSERT OR IGNORE INTO sent_emails
+       (id, business_id, sender_id, gmail_account_id, kind, recipient,
+        subject, body, gmail_message_id, gmail_thread_id, status, sent_at,
+        created_at, updated_at)
+     VALUES (?, ?, ?, ?, 'first', ?, 'A quick question', 'hello', ?, ?, 'sent', ?, ?, ?)`
+  ).run(id, biz.id, owner.data.profile.id, ownerGmail.id, biz.email,
+        "sentmsg-" + threadId, threadId,
+        new Date().toISOString(), new Date().toISOString(),
+        new Date().toISOString());
+  return biz;
+}
+const seedCases = [
+  ["No Web Noodles", "thread-price", "orders@noweb.example",
+   "How much does this cost? What is your price?"],
+  ["Kent Cakes", "thread-stop", "cakes@kentcakes.example",
+   "No thanks, please stop emailing us."],
+  ["Bath Buns", "thread-angry", "buns@bathbuns.example",
+   "This is harassment. I will speak to my lawyer about legal action."],
+  ["Bristol Wedding Cakes", "thread-notnow", "hello@bristolcakes.example",
+   "Not now, we are busy. Try again next month please."],
+  ["Hull Noodles", "thread-robot", "hello@hullnoodles.example",
+   "Are you a robot or a real person?"],
+];
+for (const [name, tid, from, body] of seedCases) {
+  seedSent(name, tid);
+  threadMessages[tid] = [gmailMsg("reply-" + tid, from, "Re: A quick question", body)];
+}
+const check2 = await call("/api/replies/check",
+  { method: "POST", cookie: relogin.cookie });
+const byIntent = Object.fromEntries(
+  check2.data.replies.map((r) => [r.business_name, r]));
+check("price reply gets exact spec answer",
+  byIntent["No Web Noodles"].intent === "price" &&
+  byIntent["No Web Noodles"].draft_body.includes(
+    "It depends on what you need, so I don't want to guess. Can I ask what you'd like to change first?"));
+check("robot reply gets exact spec answer",
+  byIntent["Hull Noodles"].intent === "robot" &&
+  byIntent["Hull Noodles"].draft_body.includes(
+    "Software helps write our messages, and a person reads and approves each one."));
+check("stop reply: no answer, permanent team stop, business stopped",
+  byIntent["Kent Cakes"].intent === "stop" &&
+  byIntent["Kent Cakes"].status === "no_reply_needed" &&
+  byIntent["Kent Cakes"].draft_body === "" &&
+  !!DB._raw.prepare(
+    "SELECT id FROM do_not_contact WHERE email = 'cakes@kentcakes.example'").get() &&
+  DB._raw.prepare("SELECT status FROM businesses WHERE name = 'Kent Cakes'")
+    .get().status === "stopped");
+check("angry/legal reply: nothing drafted, person flagged",
+  byIntent["Bath Buns"].intent === "angry_legal_sad" &&
+  byIntent["Bath Buns"].status === "needs_person" &&
+  byIntent["Bath Buns"].draft_body === "");
+check("not-now reply snoozed with a date",
+  byIntent["Bristol Wedding Cakes"].intent === "not_now" &&
+  !!byIntent["Bristol Wedding Cakes"].snooze_until);
+
+// Reports, dashboard, free check, test AI.
+const reports = await call("/api/reports", { cookie: relogin.cookie });
+check("reports: totals, members, niches, ideas still testing",
+  reports.status === 200 && reports.data.totals.sent >= 3 &&
+  reports.data.totals.interested >= 1 && reports.data.totals.stops >= 2 &&
+  reports.data.still_testing === true &&
+  reports.data.members.length >= 2 && reports.data.niches.length >= 1 &&
+  reports.data.ideas.every((i) => i.status === "Still testing"));
+const dash = await call("/api/dashboard", { cookie: relogin.cookie });
+check("dashboard: real counts",
+  dash.status === 200 && dash.data.totals.researched >= 4 &&
+  typeof dash.data.new_replies === "number");
+const freeCheck = await call("/api/free-check", { method: "POST",
+  cookie: relogin.cookie,
+  body: { name: "Alpha Eats", url: "alpha.example", city: "Leeds" } });
+check("free check runs website checks + one-page report",
+  freeCheck.status === 200 && freeCheck.data.website_opens === true &&
+  freeCheck.data.findings.some((f) => f.id === "not_phone_friendly") &&
+  /won't bill you/.test(freeCheck.data.report_text));
+check("free check SSRF guard blocks localhost",
+  (await call("/api/free-check", { method: "POST", cookie: relogin.cookie,
+    body: { url: "http://127.0.0.1/admin" } })).status === 400);
+const draftsBefore = DB._raw.prepare(
+  "SELECT COUNT(*) AS n FROM drafts").get().n;
+const testAi = await call("/api/test-ai", { method: "POST",
+  cookie: relogin.cookie,
+  body: { niche: "Restaurants", business_name: "Sample Eats", city: "Leeds",
+          problem_id: "no_website", facts: "serves fresh food" } });
+check("test the AI drafts a labelled test, saves nothing",
+  testAi.status === 200 && testAi.data.test === true &&
+  /nothing was saved/.test(testAi.data.message) &&
+  testAi.data.body.includes("Sample Eats") &&
+  DB._raw.prepare("SELECT COUNT(*) AS n FROM drafts").get().n === draftsBefore);
+
+// Feedback, ideas CRUD, lessons.
+const fb = await call("/api/feedback", { method: "POST", cookie: member.cookie,
+  body: { message: "The Businesses page is clear." } });
+check("member submits feedback, owner sees it",
+  fb.status === 201 &&
+  (await call("/api/feedback", { cookie: relogin.cookie }))
+    .data.feedback.some((f) => f.message.includes("clear")));
+const fbId = fb.data.feedback[0].id;
+check("member cannot mark feedback done, owner can",
+  (await call(`/api/feedback/${fbId}/done`,
+    { method: "POST", cookie: member.cookie })).status === 403 &&
+  (await call(`/api/feedback/${fbId}/done`,
+    { method: "POST", cookie: relogin.cookie })).status === 200);
+const newIdea = await call("/api/ideas", { method: "POST", cookie: member.cookie,
+  body: { title: "No online menu", sign: "No menu on site",
+          cost: "Hungry people may leave", service: "Online menu",
+          question: "Can people see your menu online?" } });
+const customIdea = newIdea.data.ideas.find((i) => i.title === "No online menu");
+check("team can add an idea (still testing)",
+  newIdea.status === 201 && !!customIdea && customIdea.is_custom === true);
+check("creator edits own idea; member cannot edit built-in idea",
+  (await call(`/api/ideas/${customIdea.id}`, { method: "PATCH",
+    cookie: member.cookie, body: { title: "No online menu v2" } })).status === 200 &&
+  (await call("/api/ideas/no_website", { method: "PATCH",
+    cookie: member.cookie, body: { active: false } })).status === 403);
+check("owner can switch an idea off and on",
+  (await call(`/api/ideas/${customIdea.id}`, { method: "PATCH",
+    cookie: relogin.cookie, body: { active: false } })).status === 200 &&
+  (await call(`/api/ideas/${customIdea.id}`, { method: "PATCH",
+    cookie: relogin.cookie, body: { active: true } })).status === 200);
+check("only owner approves AI lessons; lesson can be undone",
+  (await call("/api/lessons", { method: "POST", cookie: member.cookie,
+    body: { lesson: "Be brief" } })).status === 403);
+const lesson = await call("/api/lessons", { method: "POST",
+  cookie: relogin.cookie, body: { lesson: "Always keep emails under 120 words." } });
+const lessonId = lesson.data.lessons[0].id;
+check("owner lesson saved + undo works",
+  lesson.status === 201 &&
+  (await call(`/api/lessons/${lessonId}/undo`,
+    { method: "POST", cookie: relogin.cookie }))
+    .data.lessons.find((l) => l.id === lessonId).active === false);
+
+// Password change, owner reset + forced change, sessions.
+check("password change needs current password",
+  (await call("/api/me/password", { method: "POST", cookie: member.cookie,
+    body: { current_password: "wrong", new_password: "new-member-pass-1" } }))
+    .status === 401);
+check("member changes own password",
+  (await call("/api/me/password", { method: "POST", cookie: member.cookie,
+    body: { current_password: "member-pass-123",
+            new_password: "new-member-pass-1" } })).status === 200);
+const memberRelogin = await call("/api/login", { method: "POST",
+  body: { email: "member@example.com", password: "new-member-pass-1" } });
+check("member logs in with new password", memberRelogin.status === 200);
+await call(`/api/team/${memberId}/reset-password`, { method: "POST",
+  cookie: relogin.cookie, body: { temporary_password: "temp-pass-1234" } });
+const tempLogin = await call("/api/login", { method: "POST",
+  body: { email: "member@example.com", password: "temp-pass-1234" } });
+check("owner temporary password forces change + blocks app",
+  tempLogin.status === 200 &&
+  tempLogin.data.profile.must_change_password === true &&
+  (await call("/api/dashboard", { cookie: tempLogin.cookie })).status === 403);
+await call("/api/me/password", { method: "POST", cookie: tempLogin.cookie,
+  body: { current_password: "temp-pass-1234",
+          new_password: "member-final-pass-1" } });
+check("after forced change, app opens again",
+  (await call("/api/dashboard", { cookie: tempLogin.cookie })).status === 200);
+const sessions = await call("/api/me/sessions", { cookie: relogin.cookie });
+check("session list shows current login",
+  sessions.status === 200 &&
+  sessions.data.sessions.some((x) => x.current === true));
+check("logout everywhere else works",
+  (await call("/api/me/logout-everywhere",
+    { method: "POST", cookie: relogin.cookie })).status === 200);
+
+// Scheduled handler runs without sending anything.
+const sentCountBeforeCron = google.sent.length;
+let cronPromise = null;
+await worker.scheduled({}, env, { waitUntil: (p) => { cronPromise = p; } });
+await cronPromise;
+check("scheduled job prepares/checks but never sends",
+  google.sent.length === sentCountBeforeCron);
+check("health reports complete app",
+  (await call("/api/health")).data.step === "complete");
 
 
 console.log(failures === 0 ? "\nAll checks passed." : "\n" + failures + " check(s) FAILED.");

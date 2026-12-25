@@ -188,3 +188,105 @@ CREATE TABLE IF NOT EXISTS drafts (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+
+-- Complete app additions. Additive only; the Worker creates these
+-- on first API call and adds the extra columns below with
+-- idempotent ALTER TABLE migrations on the live D1:
+--   gmail_accounts.scopes, gmail_accounts.warmup_started_at,
+--   users.must_change_password, oauth_states.mode,
+--   oauth_states.gmail_account_id, drafts.idea_id, drafts.idea_test
+CREATE TABLE IF NOT EXISTS sent_emails (
+  id TEXT PRIMARY KEY,
+  business_id TEXT NOT NULL REFERENCES businesses (id) ON DELETE CASCADE,
+  draft_id TEXT REFERENCES drafts (id) ON DELETE SET NULL,
+  follow_up_id TEXT,
+  reply_id TEXT,
+  sender_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  gmail_account_id TEXT NOT NULL REFERENCES gmail_accounts (id) ON DELETE CASCADE,
+  kind TEXT NOT NULL DEFAULT 'first' CHECK (kind IN ('first','follow_up','reply')),
+  recipient TEXT NOT NULL,
+  subject TEXT NOT NULL DEFAULT '',
+  body TEXT NOT NULL DEFAULT '',
+  gmail_message_id TEXT NOT NULL DEFAULT '',
+  gmail_thread_id TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'sending'
+    CHECK (status IN ('sending','sent','failed')),
+  error TEXT NOT NULL DEFAULT '',
+  sent_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+   );
+CREATE TABLE IF NOT EXISTS follow_ups (
+  id TEXT PRIMARY KEY,
+  business_id TEXT NOT NULL REFERENCES businesses (id) ON DELETE CASCADE,
+  sent_email_id TEXT NOT NULL REFERENCES sent_emails (id) ON DELETE CASCADE,
+  owner_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  gmail_account_id TEXT REFERENCES gmail_accounts (id) ON DELETE SET NULL,
+  stage INTEGER NOT NULL CHECK (stage IN (3,7,14)),
+  due_at TEXT NOT NULL,
+  subject TEXT NOT NULL DEFAULT '',
+  body TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'scheduled'
+    CHECK (status IN ('scheduled','due','approved','rejected','sending','sent','cancelled','snoozed')),
+  approved_at TEXT,
+  sent_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE (sent_email_id, stage)
+   );
+CREATE TABLE IF NOT EXISTS replies (
+  id TEXT PRIMARY KEY,
+  business_id TEXT NOT NULL REFERENCES businesses (id) ON DELETE CASCADE,
+  sent_email_id TEXT REFERENCES sent_emails (id) ON DELETE SET NULL,
+  owner_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  gmail_account_id TEXT REFERENCES gmail_accounts (id) ON DELETE SET NULL,
+  gmail_message_id TEXT NOT NULL UNIQUE,
+  gmail_thread_id TEXT NOT NULL DEFAULT '',
+  from_email TEXT NOT NULL DEFAULT '',
+  subject TEXT NOT NULL DEFAULT '',
+  body TEXT NOT NULL DEFAULT '',
+  intent TEXT NOT NULL DEFAULT 'unsure',
+  draft_subject TEXT NOT NULL DEFAULT '',
+  draft_body TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'new'
+    CHECK (status IN ('new','approved','rejected','sending','sent','no_reply_needed','needs_person')),
+  needs_person INTEGER NOT NULL DEFAULT 0,
+  snooze_until TEXT,
+  received_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+   );
+CREATE TABLE IF NOT EXISTS feedback (
+  id TEXT PRIMARY KEY,
+  created_by TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  message TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','done')),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+   );
+CREATE TABLE IF NOT EXISTS ideas (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  niches TEXT NOT NULL DEFAULT 'all',
+  sign TEXT NOT NULL DEFAULT '',
+  cost TEXT NOT NULL DEFAULT '',
+  service TEXT NOT NULL DEFAULT '',
+  question TEXT NOT NULL DEFAULT '',
+  weight INTEGER NOT NULL DEFAULT 5,
+  active INTEGER NOT NULL DEFAULT 1,
+  is_custom INTEGER NOT NULL DEFAULT 0,
+  created_by TEXT REFERENCES users (id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+   );
+CREATE TABLE IF NOT EXISTS ai_lessons (
+  id TEXT PRIMARY KEY,
+  lesson TEXT NOT NULL,
+  active INTEGER NOT NULL DEFAULT 1,
+  created_by TEXT REFERENCES users (id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+   );
+CREATE UNIQUE INDEX IF NOT EXISTS sent_first_business_idx ON sent_emails (business_id) WHERE kind = 'first' AND status <> 'failed'`,;
+CREATE UNIQUE INDEX IF NOT EXISTS sent_followup_idx ON sent_emails (follow_up_id) WHERE kind = 'follow_up' AND status <> 'failed' AND follow_up_id IS NOT NULL`,;
+CREATE UNIQUE INDEX IF NOT EXISTS sent_reply_idx ON sent_emails (reply_id) WHERE kind = 'reply' AND status <> 'failed' AND reply_id IS NOT NULL`,;
