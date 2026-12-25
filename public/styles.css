@@ -348,3 +348,20 @@ fieldset {
   margin: 16px 0;
 }
 fieldset legend { font-weight: 700; padding: 0 6px; }
+
+/* Send-ready checklist + draft steps */
+.checklist-row {
+  display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-start;
+  padding: 10px 0; border-top: 1px solid var(--border);
+}
+.draft-steps { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
+.draft-step {
+  border: 1px solid var(--border); border-radius: 999px;
+  padding: 4px 12px; font-size: .92rem; color: var(--muted);
+}
+.draft-step.current {
+  border-color: var(--green); color: var(--text); font-weight: 700;
+  background: var(--green-deep);
+}
+.draft-step.done { color: var(--green); border-color: var(--green-dark); }
+button:disabled { opacity: .45; cursor: not-allowed; }

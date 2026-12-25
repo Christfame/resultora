@@ -3862,6 +3862,141 @@ async function handleDraftReject(db, user, id) {
   return json({ ok: true, ...listing });
 }
 
+// Paste a message written by another AI: parse Subject:, strip
+// markdown, keep/regenerate subject, ensure sign-off + opt-out.
+// Warnings (links/prices/guarantees) are shown, never silently sent.
+function parsePastedMessage(rawText, user, settings, fallbackSubject, businessName) {
+  let text = String(rawText ?? "").replace(/\r\n?/g, "\n").trim();
+  if (!text) return { error: "Paste the message from the other AI first." };
+  if (text.length > 6000) {
+    return { error: "That message is too long. Please paste a shorter message (under 6,000 characters)." };
+  }
+  // Strip markdown code fences and bold/italic/heading markers.
+  text = text.replace(/^```[a-zA-Z]*\s*$/gm, "")
+             .replace(/\*\*([^*]+)\*\*/g, "$1")
+             .replace(/__([^_]+)__/g, "$1")
+             .replace(/^#{1,6}\s+/gm, "")
+             .trim();
+  const lines = text.split("\n");
+  let subject = "";
+  let nonEmptySeen = 0;
+  for (let i = 0; i < lines.length && nonEmptySeen < 5; i++) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    nonEmptySeen += 1;
+    const m = line.match(/^subject(?: line)?\s*:\s*(.+)$/i);
+    if (m) {
+      subject = cleanText(m[1].replace(/^["']|["']$/g, ""), 200);
+      lines.splice(i, 1);
+      break;
+    }
+  }
+  let body = lines.join("\n").replace(/^\n+/, "").trim();
+  if (!subject) {
+    const firstLine = (body.split("\n").find((l) => l.trim()) || "").trim();
+    const words = firstLine.split(/\s+/).filter(Boolean).length;
+    const titleLike = firstLine && firstLine.length <= 80 && words <= 10 &&
+      !/[.!?,;:]$/.test(firstLine) &&
+      !/^(hello|hi|hey|dear|good)\b/i.test(firstLine);
+    if (titleLike && body.includes("\n")) {
+      subject = cleanText(firstLine, 200);
+      body = body.slice(body.indexOf(firstLine) + firstLine.length).replace(/^\n+/, "").trim();
+    } else {
+      subject = cleanText(fallbackSubject, 200) ||
+        ("A quick question for " + (businessName || "your business"));
+    }
+  }
+  if (!body) return { error: "That paste had a subject but no message. Please paste the full message." };
+  const warnings = [];
+  if (/https?:\/\/|www\./i.test(body)) {
+    warnings.push("This message contains a link. Cold outreach with links can look like spam — check it before approving.");
+  }
+  if (/[$£€]\s?\d|\b\d+\s?(dollars|pounds|euros|naira)\b/i.test(body)) {
+    warnings.push("This message mentions a price. Resultora's rule is no price in the first message — check it before approving.");
+  }
+  if (/guarantee|guaranteed|double your|100%|risk[- ]free/i.test(body)) {
+    warnings.push("This message makes a guarantee-style promise. Check it before approving — never promise results.");
+  }
+  if (!body.includes(OPT_OUT)) {
+    body = body + "\n\n" + signOff(user, settings);
+  } else if (settings && settings.business_address &&
+             !body.includes(settings.business_address)) {
+    body = body.replace(OPT_OUT,
+      settings.business_address + "\n\n" + OPT_OUT);
+  }
+  return { subject, body: body.slice(0, 5000), warnings };
+}
+
+async function handleDraftPaste(db, user, request, id) {
+  const draft = await ownDraft(db, user, id);
+  if (!draft) return fail(404, "That draft was not found on your list.");
+  if (draft.business_status === "contacted") {
+    return fail(409, "This business has already been emailed, so the first draft cannot be changed.");
+  }
+  const body = await readBody(request) || {};
+  const settings = await getSettings(db);
+  const parsed = parsePastedMessage(body.text, user, settings,
+    draft.subject, draft.business_name);
+  if (parsed.error) return fail(400, parsed.error);
+  await db.prepare(
+    `UPDATE drafts
+     SET subject = ?, body = ?, status = 'draft', approved_at = NULL,
+         updated_at = ?
+     WHERE id = ? AND created_by = ?`
+  ).bind(parsed.subject, parsed.body, nowIso(), id, user.id).run();
+  const listing = await listBusinesses(db, user);
+  const updated = listing.businesses.find((b) => b.draft && b.draft.id === id);
+  return json({ ok: true,
+    message: "Message auto-filled into the draft. Read it, tick the three checks, then Approve or Approve & send. Nothing has been sent.",
+    warnings: parsed.warnings,
+    draft: updated ? updated.draft : null, ...listing });
+}
+
+// Approve all of MY drafts that have an email: ticks all three
+// checks + approved. Skips are counted with plain reasons.
+async function handleDraftApproveAll(db, user) {
+  const { results } = await db.prepare(
+    `SELECT d.id AS draft_id, d.status AS draft_status, d.body AS draft_body,
+            b.id AS business_id, b.name AS business_name, b.email,
+            b.domain, b.business_key, b.status AS business_status
+     FROM drafts d JOIN businesses b ON b.id = d.business_id
+     WHERE d.created_by = ?
+     ORDER BY b.score DESC, b.created_at DESC`
+  ).bind(user.id).all();
+  let approved = 0, alreadyApproved = 0;
+  const skipped = {};
+  const skip = (reason) => { skipped[reason] = (skipped[reason] || 0) + 1; };
+  for (const row of results) {
+    if (row.draft_status === "rejected") { skip("rejected"); continue; }
+    if (!validEmail(row.email || "")) { skip("no_email"); continue; }
+    if (row.business_status === "contacted") { skip("already_contacted"); continue; }
+    if (!String(row.draft_body || "").trim()) { skip("empty_message"); continue; }
+    if (await stopRowFor(db, row)) { skip("do_not_contact"); continue; }
+    const sent = await db.prepare(
+      `SELECT id FROM sent_emails
+       WHERE business_id = ? AND kind = 'first' AND status <> 'failed' LIMIT 1`
+    ).bind(row.business_id).first();
+    if (sent) { skip("already_sent"); continue; }
+    if (row.draft_status === "approved") { alreadyApproved += 1; continue; }
+    await db.prepare(
+      `UPDATE drafts
+       SET still_open = 1, independent = 1, right_person = 1,
+           status = 'approved', approved_at = ?, updated_at = ?
+       WHERE id = ? AND created_by = ?`
+    ).bind(nowIso(), nowIso(), row.draft_id, user.id).run();
+    approved += 1;
+  }
+  const listing = await listBusinesses(db, user);
+  const skippedTotal = Object.values(skipped).reduce((a, n) => a + n, 0);
+  return json({ ok: true, approved, already_approved: alreadyApproved,
+    skipped, skipped_total: skippedTotal,
+    message: `Approved ${approved} draft(s)` +
+      (alreadyApproved ? `, ${alreadyApproved} already approved` : "") +
+      (skippedTotal ? `, skipped ${skippedTotal} (see reasons)` : "") +
+      ". Nothing has been sent yet — use Send all approved when ready.",
+    ...listing });
+}
+
 // ------------------------------------------------------------
 // Complete app: sending, follow-ups, replies, reports, tools
 // A person must approve + tap Send for EVERY email. The
@@ -4035,9 +4170,10 @@ function sendErrorResponse(err) {
   return fail(502, "Google could not send that email. Nothing was sent. Please try again in a few minutes.");
 }
 
-// POST /api/drafts/:id/send {gmail_account_id}
-async function handleDraftSend(db, env, user, request, id) {
-  const body = await readBody(request) || {};
+// Core first-email send. Returns {ok, status, error|message,...}
+// so single send, Approve & send, and Send all approved share
+// every gate and the idempotency claim. Never bypasses gates.
+async function sendApprovedDraft(db, env, user, id, gmailId) {
   const draft = await db.prepare(
     `SELECT b.*, b.id AS bid, d.id AS did, d.subject AS subject,
             d.body AS body, d.status AS status,
@@ -4046,40 +4182,47 @@ async function handleDraftSend(db, env, user, request, id) {
      FROM drafts d JOIN businesses b ON b.id = d.business_id
      WHERE d.id = ? AND d.created_by = ?`
   ).bind(id, user.id).first();
-  if (!draft) return fail(404, "That draft was not found on your list.");
+  if (!draft) return { ok: false, status: 404,
+    error: "That draft was not found on your list." };
   const business = { ...draft, id: draft.bid, email: draft.email };
+  const failWith = (status, error) => ({ ok: false, status, error,
+    business_name: business.name, email: business.email || "" });
   if (draft.status !== "approved") {
-    return fail(400, "Approve this draft first (tick still open, independent, right person), then send.");
+    return failWith(400, "Approve this draft first (tick still open, independent, right person), then send.");
   }
   if (!draft.still_open || !draft.independent || !draft.right_person) {
-    return fail(400, "Before sending, tick all three: still open, independent, and right person.");
+    return failWith(400, "Before sending, tick all three: still open, independent, and right person.");
   }
   if (!validEmail(business.email || "")) {
-    return fail(400, "This business has no public email, so it cannot be emailed. We never guess an email.");
+    return failWith(400, "This business has no public email, so it cannot be emailed. We never guess an email.");
   }
   if (await stopRowFor(db, business)) {
-    return fail(403, "This business is on the do-not-contact list, so it cannot be emailed.");
+    return failWith(403, "This business is on the do-not-contact list, so it cannot be emailed.");
   }
   const already = await db.prepare(
     `SELECT id FROM sent_emails
      WHERE business_id = ? AND kind = 'first' AND status <> 'failed'`
   ).bind(business.id).first();
   if (already) {
-    return fail(409, "This business has already been emailed by the team, so it cannot be emailed again.");
+    return failWith(409, "This business has already been emailed by the team, so it cannot be emailed again.");
   }
-  const gate = await sendGate(db, user, cleanText(body.gmail_account_id, 80));
-  if (gate.failResponse) return gate.failResponse;
+  const gate = await sendGate(db, user, cleanText(gmailId, 80));
+  if (gate.failResponse) {
+    const data = await gate.failResponse.clone().json().catch(() => ({}));
+    return failWith(gate.failResponse.status,
+      data.error || "Sending is blocked right now.");
+  }
   const claimId = await claimSentRow(db, {
     businessId: business.id, draftId: draft.did, senderId: user.id,
     gmailId: gate.gmail.id, kind: "first", recipient: business.email,
     subject: draft.subject, body: draft.body,
   });
   if (!claimId) {
-    return fail(409, "This business is already being emailed or has been emailed. It will not be sent twice.");
+    return failWith(409, "This business is already being emailed or has been emailed. It will not be sent twice.");
   }
   if (!(await claimDailySend(db, gate.gmail))) {
     await failSentRow(db, claimId, "daily limit");
-    return fail(429, "That Gmail has reached today's limit. Choose another Gmail or wait until tomorrow.");
+    return failWith(429, "That Gmail has reached today's limit. Choose another Gmail or wait until tomorrow.");
   }
   let result;
   try {
@@ -4088,7 +4231,9 @@ async function handleDraftSend(db, env, user, request, id) {
   } catch (err) {
     await failSentRow(db, claimId, err.message);
     await releaseDailySend(db, gate.gmail);
-    return sendErrorResponse(err);
+    const resp = sendErrorResponse(err);
+    const data = await resp.clone().json().catch(() => ({}));
+    return failWith(resp.status, data.error || "Google could not send that email. Nothing was sent.");
   }
   await finishSentRow(db, claimId, result);
   const now = nowIso();
@@ -4107,9 +4252,124 @@ async function handleDraftSend(db, env, user, request, id) {
              gate.gmail.id, stage, due, now, now).run();
     } catch { /* already scheduled */ }
   }
+  return { ok: true, status: 200, business_name: business.name,
+    email: business.email, from: gate.gmail.email,
+    message: `Sent to ${business.email} from ${gate.gmail.email}. Follow-ups are set for 3, 7 and 14 days — each one still needs your approval.` };
+}
+
+// POST /api/drafts/:id/send {gmail_account_id}
+async function handleDraftSend(db, env, user, request, id) {
+  const body = await readBody(request) || {};
+  const result = await sendApprovedDraft(db, env, user, id, body.gmail_account_id);
+  if (!result.ok) return fail(result.status, result.error);
   const listing = await listBusinesses(db, user);
-  return json({ ok: true,
-    message: `Sent to ${business.email} from ${gate.gmail.email}. Follow-ups are set for 3, 7 and 14 days — each one still needs your approval.`,
+  return json({ ok: true, message: result.message, ...listing });
+}
+
+// POST /api/drafts/:id/approve-and-send
+// {gmail_account_id, subject, body, still_open, independent, right_person}
+// One user action: approve (with the three ticks) then send.
+async function handleDraftApproveAndSend(db, env, user, request, id) {
+  const body = await readBody(request) || {};
+  const draft = await ownDraft(db, user, id);
+  if (!draft) return fail(404, "That draft was not found on your list.");
+  const stillOpen = body.still_open !== undefined ? !!body.still_open : !!draft.still_open;
+  const independent = body.independent !== undefined ? !!body.independent : !!draft.independent;
+  const rightPerson = body.right_person !== undefined ? !!body.right_person : !!draft.right_person;
+  if (!stillOpen || !independent || !rightPerson) {
+    return fail(400,
+      "Before Approve & send, tick all three: still open, independent, and right person.");
+  }
+  const text = body.body !== undefined ? String(body.body).slice(0, 5000) : draft.body;
+  if (!text.trim()) return fail(400, "The message cannot be empty.");
+  if (!validEmail(draft.business_email || "")) {
+    return fail(400, "This business has no public email, so it cannot be emailed. We never guess an email.");
+  }
+  const stop = await stopRowFor(db, {
+    business_key: draft.business_key, email: draft.business_email,
+    domain: draft.business_domain });
+  if (stop) {
+    return fail(403, "This business is on the do-not-contact list, so it cannot be emailed.");
+  }
+  await db.prepare(
+    `UPDATE drafts
+     SET body = ?, subject = ?, still_open = 1, independent = 1,
+         right_person = 1, status = 'approved', approved_at = ?,
+         updated_at = ?
+     WHERE id = ? AND created_by = ?`
+  ).bind(text,
+         body.subject !== undefined ? cleanText(body.subject, 200) : draft.subject,
+         nowIso(), nowIso(), id, user.id).run();
+  const result = await sendApprovedDraft(db, env, user, id, body.gmail_account_id);
+  if (!result.ok) {
+    // Draft stays approved and ready; error says plainly why
+    // nothing was sent (address missing, paused, limit, ...).
+    return fail(result.status,
+      "Approved, but not sent: " + result.error);
+  }
+  const listing = await listBusinesses(db, user);
+  return json({ ok: true, message: "Approved and " +
+    result.message.charAt(0).toLowerCase() + result.message.slice(1),
+    ...listing });
+}
+
+// POST /api/drafts/send-all {gmail_account_id}
+// Sends MY approved drafts with email, one by one, respecting
+// every gate. Returns sent/skipped/failed summary with reasons.
+async function handleDraftSendAll(db, env, user, request) {
+  const body = await readBody(request) || {};
+  const gmailId = cleanText(body.gmail_account_id, 80);
+  if (!gmailId) return fail(400, "Choose which Gmail sends these emails first.");
+  const { results } = await db.prepare(
+    `SELECT d.id AS draft_id, d.status AS draft_status,
+            b.name AS business_name, b.email, b.status AS business_status
+     FROM drafts d JOIN businesses b ON b.id = d.business_id
+     WHERE d.created_by = ? AND d.status = 'approved'
+     ORDER BY b.score DESC, b.created_at DESC
+     LIMIT 100`
+  ).bind(user.id).all();
+  let sent = 0, skipped = 0, failed = 0;
+  const details = [];
+  for (const row of results) {
+    if (!validEmail(row.email || "")) {
+      skipped += 1;
+      details.push({ business: row.business_name, email: row.email || "",
+        ok: false, skipped: true,
+        reason: "No public email found, so it cannot be emailed." });
+      continue;
+    }
+    if (row.business_status === "contacted") {
+      skipped += 1;
+      details.push({ business: row.business_name, email: row.email,
+        ok: false, skipped: true, reason: "Already emailed by the team." });
+      continue;
+    }
+    const result = await sendApprovedDraft(db, env, user, row.draft_id, gmailId);
+    if (result.ok) {
+      sent += 1;
+      details.push({ business: row.business_name, email: row.email,
+        ok: true, reason: result.message });
+    } else if ([400, 403, 409].includes(result.status) &&
+               /already|do-not-contact|no public email/i.test(result.error)) {
+      skipped += 1;
+      details.push({ business: row.business_name, email: row.email,
+        ok: false, skipped: true, reason: result.error });
+    } else {
+      failed += 1;
+      details.push({ business: row.business_name, email: row.email,
+        ok: false, skipped: false, reason: result.error });
+    }
+  }
+  const listing = await listBusinesses(db, user);
+  const firstProblem = details.find((d) => !d.ok);
+  return json({ ok: true, sent, skipped, failed, total: results.length,
+    results: details,
+    message: `Send all approved finished: ${sent} sent, ${skipped} skipped, ${failed} failed` +
+      (results.length === 0
+        ? ". There were no approved drafts. Approve drafts first."
+        : firstProblem && sent === 0
+          ? ". First problem: " + firstProblem.reason
+          : "."),
     ...listing });
 }
 
@@ -5165,7 +5425,8 @@ async function handleApi(request, env, url) {
      "/api/test-ai", "/api/feedback", "/api/lessons",
      "/api/me/password", "/api/me/sessions", "/api/me/logout-everywhere"]
       .includes(path) ||
-    /^\/api\/drafts\/[^/]+(\/(approve|reject|send|regenerate))?$/.test(path) ||
+    /^\/api\/drafts\/(approve-all|send-all)$/.test(path) ||
+    /^\/api\/drafts\/[^/]+(\/(approve|reject|send|regenerate|paste|approve-and-send))?$/.test(path) ||
     /^\/api\/follow-ups\/[^/]+\/(approve|reject|send)$/.test(path) ||
     /^\/api\/follow-ups\/[^/]+$/.test(path) ||
     /^\/api\/replies\/[^/]+\/(approve|reject|send)$/.test(path) ||
@@ -5214,7 +5475,8 @@ async function handleApi(request, env, url) {
     "/api/replies/check", "/api/free-check", "/api/test-ai",
     "/api/feedback", "/api/lessons"];
   if (approvedPaths.includes(path) ||
-      /^\/api\/(drafts|follow-ups|replies|ideas|feedback|lessons)\/[^/]+(\/(approve|reject|send|regenerate|done|undo|restore))?$/.test(path)) {
+      /^\/api\/drafts\/(approve-all|send-all)$/.test(path) ||
+      /^\/api\/(drafts|follow-ups|replies|ideas|feedback|lessons)\/[^/]+(\/(approve|reject|send|regenerate|paste|approve-and-send|done|undo|restore))?$/.test(path)) {
     if (!isApproved(user)) return fail(403, "The owner must approve you first.");
     if (path === "/api/dashboard" && method === "GET") {
       return json(await dashboardPayload(db, user));
@@ -5330,7 +5592,13 @@ async function handleApi(request, env, url) {
     if (path === "/api/overture/import" && method === "POST") {
       return handleOvertureImport(db, user, request);
     }
-    const draftAction = path.match(/^\/api\/drafts\/([^/]+)(?:\/(approve|reject|send|regenerate))?$/);
+    if (path === "/api/drafts/approve-all" && method === "POST") {
+      return handleDraftApproveAll(db, user);
+    }
+    if (path === "/api/drafts/send-all" && method === "POST") {
+      return handleDraftSendAll(db, env, user, request);
+    }
+    const draftAction = path.match(/^\/api\/drafts\/([^/]+)(?:\/(approve|reject|send|regenerate|paste|approve-and-send))?$/);
     if (draftAction) {
       const id = decodeURIComponent(draftAction[1]);
       if (!draftAction[2] && method === "PATCH") {
@@ -5344,6 +5612,12 @@ async function handleApi(request, env, url) {
       }
       if (draftAction[2] === "send" && method === "POST") {
         return handleDraftSend(db, env, user, request, id);
+      }
+      if (draftAction[2] === "approve-and-send" && method === "POST") {
+        return handleDraftApproveAndSend(db, env, user, request, id);
+      }
+      if (draftAction[2] === "paste" && method === "POST") {
+        return handleDraftPaste(db, user, request, id);
       }
       if (draftAction[2] === "regenerate" && method === "POST") {
         return handleDraftRegenerate(db, env, user, request, id);

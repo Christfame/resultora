@@ -1572,6 +1572,207 @@ check("Overture cache hit + cross-source dedupe (2+1 found, merged to 2)",
   overtureEats.sources.includes("Overture Maps") &&
   overtureEats.email === "hi@overtureeats.example");
 
+
+// --- Approve/send flow fix: checklist, bulk, copy, paste -----
+check("static: send-ready checklist + inline address form + blockers",
+  app.includes("Send-ready checklist") &&
+  app.includes("send-ready-business-form") &&
+  app.includes("Google and the law need a real business address") &&
+  app.includes("Sending is blocked") &&
+  app.includes("Ask the owner to save the business name"));
+check("static: approve all + send all + copy research + paste auto-fill",
+  app.includes("Tick all 3 checks + Approve all drafts with email") &&
+  app.includes("Send all approved") &&
+  app.includes("Copy research for AI") &&
+  app.includes("Copy all research") &&
+  app.includes("Paste message from another AI") &&
+  app.includes("Auto-fill draft") &&
+  app.includes("Approve &amp; send"));
+check("static: copy text builder markers + external AI prompt",
+  app.includes("researchTextForBusiness") &&
+  app.includes("allResearchText") &&
+  app.includes("expert cold outreach writer") &&
+  app.includes("Subject: <short personalised subject>") &&
+  app.includes("Proven problem:") &&
+  app.includes("What Resultora noticed:") &&
+  app.includes("Current Resultora draft") &&
+  app.includes("navigator.clipboard.writeText") &&
+  app.includes('document.execCommand("copy")'));
+check("static: draft steps 1-4 with current highlight",
+  app.includes("1 Check ticks") && app.includes("2 Approve") &&
+  app.includes("3 Choose Gmail") && app.includes("4 Send") &&
+  app.includes("draftStepsHtml"));
+
+// Fresh fixtures for exact bulk counts.
+const ownerId = ownerRow.id;
+const memberRow = DB._raw.prepare(
+  "SELECT id FROM users WHERE email = 'member@example.com'").get() ||
+  DB._raw.prepare("SELECT id FROM users WHERE role = 'member' AND status = 'approved'").get();
+DB._raw.prepare(
+  "UPDATE drafts SET status = 'rejected' WHERE created_by = ?").run(ownerId);
+await call("/api/settings", { method: "PATCH", cookie: relogin.cookie,
+  body: { real_sending: true, paused: false,
+          business_name: "Resultora",
+          business_address: "1 Test Street, Lagos, Nigeria" } });
+DB._raw.prepare(
+  "UPDATE gmail_accounts SET sent_today = 0, warmup_enabled = 0, daily_limit = 100 WHERE id = ?"
+).run(ownerGmail.id);
+let fixtureN = 0;
+function makeFixture(name, email, draftStatus, creatorId, bizStatus) {
+  fixtureN += 1;
+  const bizId = "fixture-biz-" + fixtureN;
+  const draftId = "fixture-draft-" + fixtureN;
+  const now = new Date().toISOString();
+  DB._raw.prepare(
+    `INSERT INTO businesses
+       (id, created_by, business_key, niche, name, city, country, address,
+        phone, website, domain, email, source, label, problem_id,
+        problem_title, problem_proof, proof_page, checked_at, score,
+        confidence, status, created_at, updated_at)
+     VALUES (?, ?, ?, 'Restaurants', ?, 'London', 'United Kingdom',
+        '1 Fixture Street', '020 7946 0000', 'https://fixture.example/',
+        'fixture.example', ?, 'OpenStreetMap', 'True detail',
+        'not_phone_friendly', 'Website not phone-friendly',
+        'Homepage has no mobile viewport.', 'https://fixture.example/',
+        ?, 80, 'high', ?, ?, ?)`
+  ).run(bizId, creatorId, "fixture:" + fixtureN, name, email,
+        now, bizStatus || "new", now, now);
+  DB._raw.prepare(
+    `INSERT INTO drafts
+       (id, business_id, created_by, subject, body, status,
+        still_open, independent, right_person, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?)`
+  ).run(draftId, bizId, creatorId, "Old subject for " + name,
+        "Hello " + name + " team, old draft body. One question?",
+        draftStatus, now, now);
+  return { bizId, draftId };
+}
+const bulkA = makeFixture("Bulk Alpha", "a@bulk.example", "draft", ownerId);
+const bulkB = makeFixture("Bulk Beta", "b@bulk.example", "draft", ownerId);
+makeFixture("Bulk NoEmail", "", "draft", ownerId);
+makeFixture("Bulk Rejected", "r@bulk.example", "rejected", ownerId);
+const bulkStopped = makeFixture("Bulk Stopped", "stop@bulk.example", "draft", ownerId);
+DB._raw.prepare(
+  `INSERT INTO do_not_contact (id, email, reason, created_by, created_at)
+   VALUES ('fixture-stop', 'stop@bulk.example', 'test', ?, ?)`
+).run(ownerId, new Date().toISOString());
+const memberFixture = makeFixture("Member Only", "m@bulk.example", "draft", memberRow.id);
+const bulkG = makeFixture("Bulk Gamma", "g@bulk.example", "approved", ownerId);
+DB._raw.prepare(
+  "UPDATE drafts SET still_open = 1, independent = 1, right_person = 1 WHERE id = ?"
+).run(bulkG.draftId);
+
+// Paste: Subject line + markdown stripped + warnings + sign-off.
+const pasteA = await call(`/api/drafts/${bulkA.draftId}/paste`,
+  { method: "POST", cookie: relogin.cookie, body: { text:
+    "```\nSubject: **Bulk Alpha phone bookings?**\n\n" +
+    "Hello Bulk Alpha team, I saw your menu. See https://example.com " +
+    "for £50, guaranteed results. Want the free check?\n```" } });
+const pasteABiz = pasteA.data.businesses.find((b) => b.id === bulkA.bizId);
+check("paste parses Subject, strips markdown, auto-fills draft",
+  pasteA.status === 200 &&
+  pasteABiz.draft.subject === "Bulk Alpha phone bookings?" &&
+  !pasteABiz.draft.body.includes("**") &&
+  !pasteABiz.draft.body.includes("```") &&
+  pasteABiz.draft.status === "draft");
+check("paste appends sign-off + address + opt-out when missing",
+  pasteABiz.draft.body.includes("1 Test Street, Lagos, Nigeria") &&
+  pasteABiz.draft.body.includes('Reply "no thanks"'));
+check("paste warns on link, price and guarantee (not silently sent)",
+  pasteA.data.warnings.length === 3 &&
+  /link/i.test(pasteA.data.warnings.join(" ")) &&
+  /price/i.test(pasteA.data.warnings.join(" ")) &&
+  /guarantee/i.test(pasteA.data.warnings.join(" ")));
+// Paste without subject: title-like first line becomes subject.
+const pasteB = await call(`/api/drafts/${bulkB.draftId}/paste`,
+  { method: "POST", cookie: relogin.cookie, body: { text:
+    "Bulk Beta quiet nights\n\nHello Bulk Beta team, one quick question " +
+    "about bookings. Shall I send the free check?" } });
+const pasteBBiz = pasteB.data.businesses.find((b) => b.id === bulkB.bizId);
+check("paste no-subject: title-like first line becomes subject",
+  pasteB.status === 200 &&
+  pasteBBiz.draft.subject === "Bulk Beta quiet nights" &&
+  pasteBBiz.draft.body.startsWith("Hello Bulk Beta team"));
+// Paste greeting-only keeps existing subject.
+const pasteB2 = await call(`/api/drafts/${bulkB.draftId}/paste`,
+  { method: "POST", cookie: relogin.cookie, body: { text:
+    "Hello Bulk Beta team, I noticed your menu page. " +
+    "Would a free one-page check help?" } });
+const pasteB2Biz = pasteB2.data.businesses.find((b) => b.id === bulkB.bizId);
+check("paste greeting keeps existing subject",
+  pasteB2Biz.draft.subject === "Bulk Beta quiet nights");
+check("paste empty rejected + member cannot paste owner's draft",
+  (await call(`/api/drafts/${bulkA.draftId}/paste`, { method: "POST",
+    cookie: relogin.cookie, body: { text: "  " } })).status === 400 &&
+  (await call(`/api/drafts/${bulkA.draftId}/paste`, { method: "POST",
+    cookie: member.cookie, body: { text: "Subject: X\n\nHello?" } }))
+    .status !== 200);
+
+// Approve all: exact counts, skips, ownership.
+const approveAll = await call("/api/drafts/approve-all",
+  { method: "POST", cookie: relogin.cookie });
+check("approve-all approves own email drafts, counts skips",
+  approveAll.status === 200 && approveAll.data.approved === 2 &&
+  approveAll.data.already_approved === 1 &&
+  approveAll.data.skipped.no_email === 1 &&
+  approveAll.data.skipped.rejected >= 1 &&
+  approveAll.data.skipped.do_not_contact === 1);
+check("approve-all ticks all three checks",
+  DB._raw.prepare(
+    "SELECT COUNT(*) AS n FROM drafts WHERE id IN (?, ?) AND status = 'approved' " +
+    "AND still_open = 1 AND independent = 1 AND right_person = 1"
+  ).get(bulkA.draftId, bulkB.draftId).n === 2);
+check("approve-all does not touch another member's draft",
+  DB._raw.prepare("SELECT status FROM drafts WHERE id = ?")
+    .get(memberFixture.draftId).status === "draft");
+
+// Approve & send blocked by missing address, then success.
+const bulkH = makeFixture("Bulk Hotel", "h@bulk.example", "draft", ownerId);
+await call("/api/settings", { method: "PATCH", cookie: relogin.cookie,
+  body: { business_address: "" } });
+const sentBeforeApproveSend = google.sent.length;
+const blockedApproveSend = await call(
+  `/api/drafts/${bulkH.draftId}/approve-and-send`,
+  { method: "POST", cookie: relogin.cookie, body: {
+      gmail_account_id: ownerGmail.id, still_open: true,
+      independent: true, right_person: true } });
+check("approve-and-send blocked plainly when address missing, nothing sent",
+  blockedApproveSend.status === 400 &&
+  /Approved, but not sent/.test(blockedApproveSend.data.error) &&
+  /business address/.test(blockedApproveSend.data.error) &&
+  google.sent.length === sentBeforeApproveSend);
+await call("/api/settings", { method: "PATCH", cookie: relogin.cookie,
+  body: { business_address: "1 Test Street, Lagos, Nigeria" } });
+const okApproveSend = await call(
+  `/api/drafts/${bulkH.draftId}/approve-and-send`,
+  { method: "POST", cookie: relogin.cookie, body: {
+      gmail_account_id: ownerGmail.id, still_open: true,
+      independent: true, right_person: true } });
+check("approve-and-send approves and sends in one action (mocked Gmail)",
+  okApproveSend.status === 200 &&
+  /Approved and sent to h@bulk\.example/.test(okApproveSend.data.message) &&
+  google.sent.length === sentBeforeApproveSend + 1 &&
+  DB._raw.prepare("SELECT status FROM businesses WHERE id = ?")
+    .get(bulkH.bizId).status === "contacted");
+
+// Send all approved: summary sent/skipped/failed.
+makeFixture("Bulk NoEmail Approved", "", "approved", ownerId);
+makeFixture("Bulk Contacted Approved", "c@bulk.example", "approved",
+  ownerId, "contacted");
+const sentBeforeSendAll = google.sent.length;
+const sendAll = await call("/api/drafts/send-all",
+  { method: "POST", cookie: relogin.cookie,
+    body: { gmail_account_id: ownerGmail.id } });
+check("send-all sends approved with email one by one, summary counts",
+  sendAll.status === 200 && sendAll.data.sent === 3 &&
+  sendAll.data.skipped === 3 && sendAll.data.failed === 0 &&
+  google.sent.length === sentBeforeSendAll + 3 &&
+  /3 sent, 3 skipped, 0 failed/.test(sendAll.data.message));
+check("send-all results carry per-business reasons",
+  sendAll.data.results.length === 6 &&
+  sendAll.data.results.some((r) => r.skipped && /No public email/.test(r.reason)) &&
+  sendAll.data.results.some((r) => r.ok && /Sent to/.test(r.reason)));
+
 // Scheduled handler runs without sending anything.
 const sentCountBeforeCron = google.sent.length;
 let cronPromise = null;

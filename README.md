@@ -287,6 +287,41 @@ businesses and may keep fewer after exclusions/need filtering.
 
 ## Sending, follow-ups and replies
 
+- **Send-ready checklist (top of Businesses):** Gmail connected?
+  Business name + real address saved? Real sending On? Not
+  paused? Each item shows Ready/Blocked with its fix right there —
+  the owner can save the business name/address inline (Google and
+  the law need a real address in the sign-off; sending is blocked
+  until saved), turn Real sending On, or lift the pause.
+  Non-owners see an ask-the-owner note.
+- **Copy research / paste back:** **Copy research for AI** (per
+  business) and **Copy all research** (top, businesses with email
+  first, capped) copy clean plain text — business, niche,
+  city/address, website, email, phone, source, label, proven
+  problem + proof + page + date, noticed signals, current draft —
+  plus a ready prompt for another AI (solid personalised cold
+  outreach, simple English, one question, no invented
+  facts/prices/links, return `Subject:` then body). Paste that
+  AI's message into **Paste message from another AI** and tap
+  **Auto-fill draft**: the Subject line is parsed (or kept /
+  taken from a title-like first line), markdown is stripped, the
+  sign-off/opt-out is appended if missing, links/prices/
+  guarantees are warned about (never silently sent), and the
+  draft returns to draft status for approval.
+- **Approve all / Send all:** **Tick all 3 checks + Approve all
+  drafts with email** (confirm first) approves only your own
+  drafts with an email that are not contacted/stop-listed, and
+  reports approved/already-approved/skipped with reasons.
+  **Send all approved** sends your approved drafts with email one
+  by one from the chosen Gmail, respecting every gate, and
+  reports sent/skipped/failed with per-business reasons.
+- **Approve & send (per draft):** draft cards show steps
+  **1 Check ticks → 2 Approve → 3 Choose Gmail → 4 Send** with
+  the current step highlighted. **Approve & send** approves and
+  sends in one action after confirming the exact From/To/
+  subject/body; if a gate blocks it (address missing, paused,
+  limit, no email, already sent) the error says so in plain
+  English and the draft stays approved and ready.
 - **Sending:** approved draft → choose which own connected Gmail
   sends (picker shows sent today / today's limit / warm-up) →
   confirm the exact recipient, subject and body → Send. The

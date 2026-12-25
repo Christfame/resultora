@@ -44,7 +44,7 @@
     dashboard: null, reports: null, followUps: [], replies: [],
     feedback: [], lessons: [], sessions: [],
     freeCheck: null, testAi: null, busyAction: null, busyDraft: null,
-    busyResearch: false,
+    busyResearch: false, busyBulk: null,
     researchForm: { niche: "Restaurants", own_niche: "", city: "",
                     country: "", count: 10, need: "any",
                     sources: ["overture", "openstreetmap", "registers"] },
@@ -744,6 +744,255 @@
       '<p class="muted small">Regenerating makes fresh scored versions from the proven signals. If this draft was approved, it returns to draft for approval again.</p>';
   }
 
+
+  // ----------------------------------------------------------
+  // Send-ready checklist, bulk actions, copy research for AI
+  // ----------------------------------------------------------
+
+  function connectedGmails() {
+    return state.gmails.filter(function (g) { return g.status === "connected"; });
+  }
+
+  function sendBlockers() {
+    var st = state.settings || {};
+    var blockers = [];
+    if (!connectedGmails().length) blockers.push("Connect a Gmail first");
+    if (!st.business_name || !st.business_address) {
+      blockers.push("Owner must save business name + real business address");
+    }
+    if (!st.real_sending) blockers.push("Real sending is Off");
+    if (st.paused) blockers.push("Paused for everyone");
+    return blockers;
+  }
+
+  function myDraftsWithEmail() {
+    return state.businesses.filter(function (b) {
+      return b.draft && b.draft.mine && b.email &&
+        b.draft.status !== "rejected" && b.status !== "contacted";
+    });
+  }
+
+  function myApprovedReady() {
+    return state.businesses.filter(function (b) {
+      return b.draft && b.draft.mine && b.email &&
+        b.draft.status === "approved" && b.status !== "contacted";
+    });
+  }
+
+  function checklistRow(ok, title, detail, actionHtml) {
+    return '<div class="checklist-row"><div style="flex:1">' +
+      "<strong>" + (ok ? "✓ " : "✗ ") + esc(title) + "</strong>" +
+      '<p class="muted small">' + esc(detail) + "</p></div>" +
+      '<span class="badge ' + (ok ? "green" : "red") + '">' +
+      (ok ? "Ready" : "Blocked") + "</span>" + (actionHtml || "") + "</div>";
+  }
+
+  function sendReadyChecklistHtml() {
+    var st = state.settings || {};
+    var connected = connectedGmails();
+    var hasIdentity = !!(st.business_name && st.business_address);
+    var identityAction = "";
+    if (!hasIdentity && isOwner()) {
+      identityAction =
+        '<form id="send-ready-business-form" style="flex-basis:100%">' +
+        '<p class="muted small">Google and the law need a real business address ' +
+        "in the sign-off of every outreach email. Sending is blocked until you save it here.</p>" +
+        '<label for="sr-business-name">Business name</label>' +
+        '<input id="sr-business-name" name="business_name" value="' +
+          esc(st.business_name || "") + '" placeholder="e.g. Jaslinda Agency" required>' +
+        '<label for="sr-business-address">Real business address</label>' +
+        '<input id="sr-business-address" name="business_address" value="' +
+          esc(st.business_address || "") +
+          '" placeholder="Street, city, country" required>' +
+        '<div class="btn-row"><button class="btn small-btn" type="submit">' +
+        "Save business name and address</button></div></form>";
+    } else if (!hasIdentity) {
+      identityAction = '<p class="muted small" style="flex-basis:100%">' +
+        "Ask the owner to save the business name and real business address. " +
+        "Sending is blocked until then.</p>";
+    }
+    var realAction = !st.real_sending && isOwner()
+      ? '<button class="btn small-btn secondary" data-action="enable-real-sending">Turn Real sending On</button>'
+      : !st.real_sending
+        ? '<span class="muted small">Ask the owner</span>' : "";
+    var pauseAction = st.paused && isOwner()
+      ? '<button class="btn small-btn secondary" data-action="lift-pause">Lift pause</button>'
+      : st.paused ? '<span class="muted small">Ask the owner</span>' : "";
+    var blockers = sendBlockers();
+    return '<section class="card"><h2>Send-ready checklist</h2>' +
+      (blockers.length
+        ? '<div class="notice warn" role="status"><strong>Sending is blocked:</strong> ' +
+          esc(blockers.join(" · ")) + ". Fix the ✗ items below.</div>"
+        : '<div class="notice good" role="status"><strong>All ready.</strong> ' +
+          "Approve a draft, choose your Gmail, and send.</div>") +
+      checklistRow(connected.length > 0, "Gmail connected",
+        connected.length
+          ? connected.map(function (g) { return g.email; }).join(", ")
+          : "No Gmail connected yet. Connect one to send.",
+        connected.length ? ""
+          : '<button class="btn small-btn secondary" data-action="nav" data-page="gmails">Connect a Gmail</button>') +
+      checklistRow(hasIdentity, "Business name and real address saved",
+        hasIdentity
+          ? st.business_name + " — " + st.business_address
+          : "Missing. It goes at the end of every email, so sending is blocked.",
+        identityAction) +
+      checklistRow(!!st.real_sending, "Real sending On",
+        st.real_sending
+          ? "Approved messages can be sent when a person taps Send."
+          : "Off blocks every real email to a business.",
+        realAction) +
+      checklistRow(!st.paused, "Not paused",
+        st.paused
+          ? "Pause everyone is on. All sending is stopped."
+          : "Pause everyone is off.",
+        pauseAction) +
+      "</section>";
+  }
+
+  function bulkActionsHtml() {
+    var withEmail = myDraftsWithEmail().length;
+    var approved = myApprovedReady().length;
+    var busy = state.busyBulk;
+    return '<section class="card"><h2>Do it for all</h2>' +
+      '<p class="muted">Your drafts with an email: <strong>' + withEmail +
+      "</strong> · approved and ready: <strong>" + approved + "</strong></p>" +
+      gmailPickerHtml("bulk-gmail") +
+      '<div class="btn-row" style="margin-top:12px">' +
+      '<button class="btn small-btn secondary" data-action="copy-all-research"' +
+        (state.businesses.length ? "" : " disabled") + ">Copy all research</button>" +
+      '<button class="btn small-btn" data-action="approve-all"' +
+        (withEmail && !busy ? "" : " disabled") + ">" +
+        (busy === "approve-all" ? "Approving…" :
+          "Tick all 3 checks + Approve all drafts with email") + "</button>" +
+      '<button class="btn small-btn" data-action="send-all-approved"' +
+        (approved && connectedGmails().length && !busy ? "" : " disabled") + ">" +
+        (busy === "send-all" ? "Sending one by one…" : "Send all approved") +
+        "</button></div>" +
+      '<p class="muted small">Copy all research gives the research to another AI. ' +
+      "Approve all ticks still open / independent / right person for your drafts with an email. " +
+      "Send all approved sends them one by one from the Gmail above, respecting limits, pause and the stop list. " +
+      "Nothing sends without your confirm.</p>" +
+      (!withEmail ? '<p class="muted small">Approve all is off because you have no drafts with an email yet.</p>' : "") +
+      (!approved ? '<p class="muted small">Send all approved is off because no draft is approved and ready yet.</p>' : "") +
+      (!connectedGmails().length ? '<p class="muted small">Connect a Gmail before sending.</p>' : "") +
+      "</section>";
+  }
+
+  var EXTERNAL_AI_PROMPT =
+    "You are an expert cold outreach writer. Using ONLY the proven research below, " +
+    "write a solid, personalised first cold outreach email for this business. " +
+    "Rules: very simple English; short and warm; open with one specific observation " +
+    "from the research; name one proven problem (or, if label is General, only ask " +
+    "one question and claim nothing); say what it may cost them using the word may; " +
+    "end with ONE easy question; no invented facts, clients, reviews, results or " +
+    "promises; no price; no list of services; no links; no false praise. " +
+    "Return exactly this format:\nSubject: <short personalised subject>\n\n<email body>";
+
+  function researchTextForBusiness(b, includePrompt) {
+    var noticed = b.noticed ||
+      (b.research_signals && b.research_signals.noticed) || [];
+    var lines = [];
+    if (includePrompt) lines.push(EXTERNAL_AI_PROMPT, "", "--- RESEARCH ---");
+    lines.push(
+      "Business: " + b.name,
+      "Niche: " + b.niche,
+      "City: " + [b.city, b.country].filter(Boolean).join(", "),
+      "Address: " + (b.address || "not listed"),
+      "Website: " + (b.website || "none listed"),
+      "Email: " + (b.email || "none found (never guess an email)"),
+      "Phone: " + (b.phone || "not listed"),
+      "Source: " + ((b.sources && b.sources.length ? b.sources : [b.source]).join(" + ")),
+      "Label: " + b.label,
+      "Proven problem: " + (b.problem_title || "none proven"),
+      "Proof: " + (b.problem_proof || ""),
+      "Proof page: " + (b.proof_page || "—") +
+        " · checked " + (b.checked_at || "").slice(0, 10),
+      "Score: " + b.score + " — " + (b.score_reasons || []).join(" "),
+      "Identity confidence: " + b.confidence +
+        (b.check_first ? " · CHECK FIRST: " + (b.check_first_reason || "") : "")
+    );
+    if (noticed.length) {
+      lines.push("What Resultora noticed:");
+      noticed.forEach(function (n) { lines.push("- " + n); });
+    }
+    if (b.website_title) lines.push("Website title: " + b.website_title);
+    if (b.website_description) lines.push("Website description: " + b.website_description);
+    if (b.draft && b.draft.mine && b.draft.body) {
+      lines.push("", "Current Resultora draft (improve it or write a better one):",
+        "Subject: " + b.draft.subject, "", b.draft.body);
+    }
+    return lines.join("\n");
+  }
+
+  function allResearchText() {
+    var sorted = state.businesses.slice().sort(function (a, b) {
+      return (b.email ? 1 : 0) - (a.email ? 1 : 0) || b.score - a.score;
+    }).slice(0, 50);
+    var text = EXTERNAL_AI_PROMPT +
+      "\n\nWrite one email per business below. For each, start with " +
+      "the business name, then Subject: line, then the body. " +
+      "Separate each business clearly.\n";
+    sorted.forEach(function (b, i) {
+      text += "\n\n===== BUSINESS " + (i + 1) + " OF " + sorted.length +
+        ": " + b.name + " =====\n" + researchTextForBusiness(b, false);
+    });
+    if (text.length > 60000) {
+      text = text.slice(0, 60000) +
+        "\n\n[Copied research was capped at 60,000 characters. Copy single businesses for the rest.]";
+    }
+    return text;
+  }
+
+  function copyTextToClipboard(text, successMessage) {
+    var done = function () { setMessage("good", successMessage); render(); };
+    var fallback = function () {
+      var ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed"; ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand("copy"); done(); }
+      catch (e) {
+        setMessage("error", "Copy did not work in this browser. Select the text and copy it by hand.");
+        render();
+      }
+      document.body.removeChild(ta);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done, fallback);
+    } else {
+      fallback();
+    }
+  }
+
+  function draftStepsHtml(b, draft) {
+    var ticksDone = draft.still_open && draft.independent && draft.right_person;
+    var current = b.status === "contacted" ? 5
+      : !ticksDone ? 1
+      : draft.status !== "approved" ? 2
+      : !connectedGmails().length ? 3 : 4;
+    var steps = ["1 Check ticks", "2 Approve", "3 Choose Gmail", "4 Send"];
+    return '<div class="draft-steps">' + steps.map(function (label, i) {
+      var n = i + 1;
+      var cls = n < current ? "done" : n === current ? "current" : "";
+      return '<span class="draft-step ' + cls + '">' +
+        (n < current ? "✓ " : "") + label + "</span>";
+    }).join("") + "</div>";
+  }
+
+  function pasteHtml(draft) {
+    return '<h3>Paste message from another AI</h3>' +
+      '<p class="muted small">Copy the research above, give it to another AI, ' +
+      "then paste its message here. Resultora auto-fills the subject and message, " +
+      "adds the sign-off and opt-out if missing, and puts it back to draft for your approval.</p>" +
+      '<label for="paste-' + draft.id + '">Paste the AI message</label>' +
+      '<textarea id="paste-' + draft.id + '" rows="7" ' +
+      'placeholder="Subject: ...&#10;&#10;Hello ... team, ..."></textarea>' +
+      '<div class="btn-row"><button class="btn small-btn secondary" ' +
+      'data-action="draft-paste" data-id="' + draft.id +
+      '">Auto-fill draft</button></div>';
+  }
+
   function businessCard(b) {
     var labelBadge = b.label === "True detail"
       ? '<span class="badge green">True detail</span>'
@@ -760,7 +1009,7 @@
           : '<span class="badge">Draft — needs your approval</span>';
       draftHtml =
         '<hr style="border-color:var(--border)">' +
-        "<h3>Your draft message</h3><p>" + statusBadge +
+        "<h3>Your draft message</h3>" + draftStepsHtml(b, draft) + "<p>" + statusBadge +
         (draft.quality_score
           ? ' <span class="badge">quality ' + draft.quality_score + "/100</span>" +
             ' <span class="badge">' + esc(draft.angle_label || ANGLE_LABELS[draft.angle] || draft.angle) + "</span>"
@@ -770,7 +1019,7 @@
             esc(draft.quality_notes) + "</p>" : "") +
         variantPickerHtml(draft) +
         (draft.status !== "rejected" && b.status !== "contacted"
-          ? regenerateHtml(draft) : "") +
+          ? regenerateHtml(draft) + pasteHtml(draft) : "") +
         '<label for="subject-' + draft.id + '">Subject</label>' +
         '<input id="subject-' + draft.id + '" value="' + esc(draft.subject) + '">' +
         '<label for="body-' + draft.id + '">Message (you can edit it)</label>' +
@@ -788,15 +1037,31 @@
         '<button class="btn small-btn danger" data-action="draft-reject" data-id="' + draft.id + '">Reject</button>' +
         "</div>" +
         (draft.idea_test ? '<p><span class="badge amber">Newer-idea test (about 1 in 5)</span></p>' : "") +
-        (draft.status === "approved" && b.status !== "contacted" && b.email
-          ? gmailPickerHtml("send-gmail-" + draft.id) +
-            '<div class="btn-row"><button class="btn" data-action="draft-send" data-id="' + draft.id +
-            '" data-business="' + esc(b.name) + '" data-email="' + esc(b.email) + '">Send this email</button></div>' +
-            '<p class="muted small">You will see the exact recipient, subject and message to confirm first. ' +
-            "Real sending must be On and Pause off. Daily and warm-up limits are checked on the server.</p>"
-          : draft.status === "approved" && !b.email
-            ? '<p class="muted">Approved, but no public email was found, so this cannot be sent. We never guess an email.</p>'
-            : '<p class="muted small">Approving does not send anything. After approval, choose your Gmail and tap Send.</p>');
+        (b.status === "contacted"
+          ? '<p class="muted">Sent. Follow-ups are set for 3, 7 and 14 days — each needs your approval on the Replies page.</p>'
+          : !b.email
+            ? '<p class="muted">No public email was found, so this cannot be sent. We never guess an email. ' +
+              "You can still copy the research for another AI.</p>"
+            : gmailPickerHtml("send-gmail-" + draft.id) +
+              '<div class="btn-row" style="margin-top:10px">' +
+              '<button class="btn" data-action="draft-approve-send" data-id="' + draft.id +
+              '" data-business="' + esc(b.name) + '" data-email="' + esc(b.email) + '"' +
+              (connectedGmails().length ? "" : " disabled") + ">Approve &amp; send</button>" +
+              (draft.status === "approved"
+                ? '<button class="btn secondary" data-action="draft-send" data-id="' + draft.id +
+                  '" data-business="' + esc(b.name) + '" data-email="' + esc(b.email) + '"' +
+                  (connectedGmails().length ? "" : " disabled") + ">Send this email</button>"
+                : "") +
+              "</div>" +
+              (connectedGmails().length ? ""
+                : '<p class="muted small">Approve &amp; send is off until you connect a Gmail.</p>') +
+              (sendBlockers().length
+                ? '<p class="muted small"><strong>Before sending:</strong> ' +
+                  esc(sendBlockers().join(" · ")) +
+                  ". See the Send-ready checklist at the top of this page.</p>"
+                : "") +
+              '<p class="muted small">Approve &amp; send ticks approval and sends in one go after you confirm ' +
+              "the exact From, To, subject and message. Daily and warm-up limits are checked on the server.</p>");
     } else if (draft) {
       draftHtml = '<hr style="border-color:var(--border)">' +
         '<p class="muted">Draft held by ' + esc(draft.owner_name || "a team member") +
@@ -840,6 +1105,11 @@
       '<p class="muted small">Why this score: ' + esc((b.score_reasons || []).join(" ")) + "</p>" +
       '<p class="muted small">Identity confidence: ' + esc(b.confidence) +
       (b.creator_name ? " · found by " + esc(b.creator_name) : "") + "</p>" +
+      '<div class="btn-row"><button class="btn small-btn secondary" ' +
+      'data-action="copy-research" data-id="' + b.id +
+      '">Copy research for AI</button></div>' +
+      '<p class="muted small">Copies this business research plus a ready prompt. ' +
+      "Give it to another AI, then paste its message back into the draft below.</p>" +
       draftHtml +
       "</section>";
   }
@@ -868,7 +1138,7 @@
       return rank(a) - rank(b) || b.score - a.score;
     });
 
-    return "<h1>Businesses</h1>" +
+    return "<h1>Businesses</h1>" + sendReadyChecklistHtml() +
       '<p class="muted">Pick a niche and a city. Resultora finds real businesses, ' +
       "checks each one's own website, proves one real problem where it can, and writes " +
       "a unique draft for your approval. Nothing is sent until you approve it, choose your Gmail, and tap Send.</p>" +
@@ -916,7 +1186,7 @@
         ? "Researching… checking each website, please wait"
         : "Start research") + "</button>" +
       "</form></section>" +
-      runSummaryHtml(state.runs[0]) +
+      runSummaryHtml(state.runs[0]) + bulkActionsHtml() +
       "<h2>Businesses found (" + sorted.length + ")</h2>" +
       (sorted.length
         ? sorted.map(businessCard).join("")
@@ -1490,6 +1760,13 @@
       return;
     }
 
+    if (form.id === "send-ready-business-form") {
+      updateSettings({
+        business_name: form.business_name.value.trim(),
+        business_address: form.business_address.value.trim(),
+      }, "Business name and address saved. That checklist item is ready now.");
+      return;
+    }
     if (form.id === "business-form") {
       updateSettings({
         business_name: form.business_name.value.trim(),
@@ -1577,6 +1854,142 @@
             render();
           });
       }
+    } else if (action === "enable-real-sending") {
+      if (window.confirm("Turn Real sending ON?\n\nApproved messages can then be sent when a person taps Send. Nothing is auto-sent.")) {
+        updateSettings({ real_sending: true }, "Real sending is ON.");
+      }
+    } else if (action === "lift-pause") {
+      updateSettings({ paused: false }, "Pause lifted. The team can send again.");
+    } else if (action === "copy-research") {
+      var copyBiz = state.businesses.filter(function (b) {
+        return b.id === el.getAttribute("data-id");
+      })[0];
+      if (copyBiz) {
+        copyTextToClipboard(researchTextForBusiness(copyBiz, true),
+          "Research for " + copyBiz.name + " copied. Give it to another AI, then paste its message back into the draft.");
+      }
+    } else if (action === "copy-all-research") {
+      copyTextToClipboard(allResearchText(),
+        "All research copied (" + Math.min(state.businesses.length, 50) +
+        " businesses, ones with email first). Give it to another AI.");
+    } else if (action === "approve-all") {
+      var approveCount = myDraftsWithEmail().length;
+      if (!window.confirm(
+        "Tick all 3 checks + Approve all drafts with email?\n\n" +
+        "This ticks still open, independent and right person, and approves " +
+        approveCount + " of your draft(s) that have an email.\n\n" +
+        "Only do this after you have checked the businesses. Nothing will be sent yet.")) return;
+      state.busyBulk = "approve-all"; setMessage(null); render();
+      api("/api/drafts/approve-all", { method: "POST" })
+        .then(function (data) {
+          state.busyBulk = null;
+          state.businesses = data.businesses || state.businesses;
+          state.runs = data.runs || state.runs;
+          var reasons = Object.keys(data.skipped || {}).map(function (k) {
+            return k.replace(/_/g, " ") + ": " + data.skipped[k];
+          });
+          setMessage("good", data.message +
+            (reasons.length ? " Skipped — " + reasons.join("; ") + "." : ""));
+          render();
+        })
+        .catch(function (error) {
+          state.busyBulk = null;
+          setMessage("error", friendlyError(error)); render();
+        });
+    } else if (action === "send-all-approved") {
+      var bulkSelect = document.getElementById("bulk-gmail");
+      var bulkGmailId = bulkSelect ? bulkSelect.value : "";
+      var bulkGmail = state.gmails.filter(function (g) {
+        return g.id === bulkGmailId;
+      })[0];
+      var sendCount = myApprovedReady().length;
+      if (!bulkGmailId) {
+        setMessage("warn", "Connect a Gmail first, then choose it above Send all approved.");
+        render(); return;
+      }
+      if (!window.confirm(
+        "Send all approved now?\n\n" + sendCount +
+        " approved email(s) will be sent one by one.\nFrom: " +
+        (bulkGmail ? bulkGmail.email : bulkGmailId) +
+        "\n\nLimits, pause, Real sending and the stop list are checked for each one.")) return;
+      state.busyBulk = "send-all";
+      setMessage("warn", "Sending approved emails one by one… please wait.");
+      render();
+      api("/api/drafts/send-all", { method: "POST",
+            body: { gmail_account_id: bulkGmailId } })
+        .then(function (data) {
+          state.busyBulk = null;
+          setMessage(data.sent ? "good" : "warn", data.message);
+          return refresh();
+        })
+        .catch(function (error) {
+          state.busyBulk = null;
+          setMessage("error", friendlyError(error)); render();
+        });
+    } else if (action === "draft-paste") {
+      var pasteId = el.getAttribute("data-id");
+      var pasteNode = document.getElementById("paste-" + pasteId);
+      var pasteText = pasteNode ? pasteNode.value : "";
+      if (!pasteText.trim()) {
+        setMessage("warn", "Paste the message from the other AI first, then tap Auto-fill draft.");
+        render(); return;
+      }
+      el.disabled = true;
+      api("/api/drafts/" + encodeURIComponent(pasteId) + "/paste", {
+        method: "POST", body: { text: pasteText },
+      }).then(function (data) {
+        state.businesses = data.businesses || state.businesses;
+        state.runs = data.runs || state.runs;
+        setMessage(data.warnings && data.warnings.length ? "warn" : "good",
+          data.message +
+          (data.warnings && data.warnings.length
+            ? " Warning: " + data.warnings.join(" ") : ""));
+        render();
+      }).catch(function (error) {
+        setMessage("error", friendlyError(error)); render();
+      });
+    } else if (action === "draft-approve-send") {
+      var asId = el.getAttribute("data-id");
+      var asRead = function (prefix) {
+        return document.getElementById(prefix + asId) || {};
+      };
+      var asPayload = {
+        subject: asRead("subject-").value || "",
+        body: asRead("body-").value || "",
+        still_open: !!asRead("open-").checked,
+        independent: !!asRead("ind-").checked,
+        right_person: !!asRead("right-").checked,
+      };
+      if (!(asPayload.still_open && asPayload.independent && asPayload.right_person)) {
+        setMessage("warn",
+          "Before Approve & send, tick all three: still open, independent, and right person.");
+        render(); return;
+      }
+      var asSelect = document.getElementById("send-gmail-" + asId);
+      var asGmailId = asSelect ? asSelect.value : "";
+      var asGmail = state.gmails.filter(function (g) {
+        return g.id === asGmailId;
+      })[0];
+      if (!asGmailId) {
+        setMessage("warn", "Connect a Gmail first, then choose it here.");
+        render(); return;
+      }
+      var asConfirm = "Approve and send this email now?\n\n" +
+        "From: " + (asGmail ? asGmail.email : asGmailId) + "\n" +
+        "To: " + el.getAttribute("data-email") + " (" +
+        el.getAttribute("data-business") + ")\n" +
+        "Subject: " + asPayload.subject + "\n\n" + asPayload.body;
+      if (!window.confirm(asConfirm)) return;
+      el.disabled = true;
+      api("/api/drafts/" + encodeURIComponent(asId) + "/approve-and-send", {
+        method: "POST",
+        body: Object.assign({}, asPayload, { gmail_account_id: asGmailId }),
+      }).then(function (data) {
+        setMessage("good", data.message || "Approved and sent.");
+        return refresh();
+      }).catch(function (error) {
+        setMessage("error", friendlyError(error)); render();
+      });
     } else if (action === "draft-variant") {
       var variantDraftId = el.getAttribute("data-id");
       api("/api/drafts/" + encodeURIComponent(variantDraftId), {
