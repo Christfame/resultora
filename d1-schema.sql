@@ -164,6 +164,7 @@ CREATE TABLE IF NOT EXISTS businesses (
   check_first INTEGER NOT NULL DEFAULT 0,
   check_first_reason TEXT NOT NULL DEFAULT '',
   checks TEXT NOT NULL DEFAULT '{}',
+  research_signals TEXT NOT NULL DEFAULT '{}',
   website_title TEXT NOT NULL DEFAULT '',
   website_description TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT 'new',
@@ -181,6 +182,10 @@ CREATE TABLE IF NOT EXISTS drafts (
   body TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT 'draft'
     CHECK (status IN ('draft', 'approved', 'rejected')),
+  variants_json TEXT NOT NULL DEFAULT '[]',
+  angle TEXT NOT NULL DEFAULT '',
+  quality_score INTEGER NOT NULL DEFAULT 0,
+  quality_notes TEXT NOT NULL DEFAULT '',
   still_open INTEGER NOT NULL DEFAULT 0,
   independent INTEGER NOT NULL DEFAULT 0,
   right_person INTEGER NOT NULL DEFAULT 0,
@@ -194,7 +199,9 @@ CREATE TABLE IF NOT EXISTS drafts (
 -- idempotent ALTER TABLE migrations on the live D1:
 --   gmail_accounts.scopes, gmail_accounts.warmup_started_at,
 --   users.must_change_password, oauth_states.mode,
---   oauth_states.gmail_account_id, drafts.idea_id, drafts.idea_test
+--   oauth_states.gmail_account_id, drafts.idea_id, drafts.idea_test,
+--   businesses.research_signals, drafts.variants_json, drafts.angle,
+--   drafts.quality_score, drafts.quality_notes
 CREATE TABLE IF NOT EXISTS sent_emails (
   id TEXT PRIMARY KEY,
   business_id TEXT NOT NULL REFERENCES businesses (id) ON DELETE CASCADE,

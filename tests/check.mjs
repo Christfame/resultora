@@ -562,6 +562,11 @@ check("schema: research tables + dedupe index",
   schema.includes("CREATE TABLE IF NOT EXISTS drafts"));
 check("wrangler: optional AI binding documented",
   wrangler.includes("[ai]") && wrangler.includes('binding = "AI"'));
+check("schema/UI: signals + draft variants/quality + regenerate",
+  schema.includes("research_signals") && schema.includes("variants_json") &&
+  schema.includes("quality_score") && app.includes("What Resultora noticed") &&
+  app.includes("Draft versions") && app.includes("Regenerate draft") &&
+  app.includes("Why it may get a reply"));
 
 const googleFetch = globalThis.fetch;
 const fetchedUrls = [];
@@ -606,6 +611,18 @@ const citySets = {
     el(41, { name: "Kent Cakes", shop: "bakery",
       email: "cakes@kentcakes.example", "addr:city": "Kent" }),
   ],
+  London: [
+    el(61, { name: "Camden Jollof House", amenity: "restaurant",
+      website: "https://camdenjollof.example/",
+      phone: "020 7946 0958", cuisine: "nigerian",
+      opening_hours: "Mo-Su 11:00-22:00",
+      "addr:housenumber": "214", "addr:street": "Camden High Street",
+      "addr:city": "London" }),
+  ],
+  Cambridge: [
+    el(71, { name: "Cambridge Crumb", shop: "bakery",
+      email: "hello@cambridgecrumb.example", "addr:city": "Cambridge" }),
+  ],
   Bristol: [
     el(51, { name: "Bristol Wedding Cakes", craft: "caterer",
       email: "hello@bristolcakes.example", "addr:city": "Bristol" }),
@@ -614,8 +631,34 @@ const citySets = {
 const sitePages = {
   "alpha.example/": `<html><head><title>Alpha Eats Leeds</title>
     <meta name="description" content="We serve fresh Nigerian food in Leeds">
-    </head><body><h1>Alpha Eats</h1><p>Fresh food daily.</p>
+    </head><body><h1>Alpha Eats</h1><h2>Fresh Nigerian food daily</h2>
+    <p>Open Monday to Saturday 11am to 10pm. Call 0113 496 0001.</p>
+    <a href="/menu">Menu</a><a href="/about">About us</a>
     <a href="/contact">Contact us</a><p>Copyright 2019 Alpha Eats</p></body></html>`,
+  "alpha.example/menu": `<html><head><title>Alpha Eats menu</title></head>
+    <body><h1>Our menu</h1><ul><li>Jollof rice</li>
+    <li>Grilled tilapia</li><li>Family platters</li></ul></body></html>`,
+  "alpha.example/about": `<html><head><title>About Alpha Eats</title></head>
+    <body><h1>Family recipes from Lagos</h1>
+    <p>We serve fresh Nigerian food for families in Leeds.</p></body></html>`,
+  "camdenjollof.example/": `<html><head><title>Camden Jollof House London</title>
+    <meta name="description" content="Nigerian restaurant serving jollof rice and grilled tilapia in Camden">
+    </head><body><h1>Camden Jollof House</h1>
+    <h2>Jollof, suya and family platters</h2>
+    <p>214 Camden High Street. Open Monday to Sunday 11:00 to 22:00.</p>
+    <a href="/menu">Menu</a><a href="/about">About</a>
+    <a href="/contact">Contact</a>
+    <p>Copyright 2020 Camden Jollof House</p></body></html>`,
+  "camdenjollof.example/menu": `<html><head><title>Camden menu</title></head>
+    <body><h1>Menu favourites</h1><ul><li>Smoky jollof rice</li>
+    <li>Suya skewers</li><li>Grilled tilapia</li>
+    <li>Family platters</li></ul></body></html>`,
+  "camdenjollof.example/about": `<html><head><title>About Camden Jollof</title></head>
+    <body><h1>Family recipes, Camden energy</h1>
+    <p>We serve Nigerian comfort food for lunch, dinner and family gatherings.</p></body></html>`,
+  "camdenjollof.example/contact": `<html><head><title>Contact Camden Jollof</title></head>
+    <body><p>For tables and parties, write to hello@camdenjollof.example.</p>
+    <p>Call 020 7946 0958.</p></body></html>`,
   "alpha.example/contact": `<html><head><title>Contact Alpha Eats</title></head>
     <body><p>Write to hello@alpha.example and we will reply soon.</p></body></html>`,
   "beta.example/": `<html><head><title>Beta Bites Leeds</title>
@@ -747,6 +790,28 @@ check("drafts unique per business, specific detail, opt-out, sign-off",
   !/https?:\/\/|\$\d|£\d/.test(alpha.draft.body) &&
   alpha.draft.status === "draft");
 
+check("deeper signals: offerings/headings/hours/phone/pages + noticed bullets",
+  alpha.research_signals.offerings.some((x) => /jollof rice/i.test(x)) &&
+  alpha.research_signals.offerings.some((x) => /grilled tilapia/i.test(x)) &&
+  alpha.research_signals.headings.some((x) => /family recipes/i.test(x)) &&
+  /11am to 10pm/i.test(alpha.research_signals.opening_hours) &&
+  alpha.research_signals.phone_present === true &&
+  alpha.research_signals.pages_checked.length >= 4 &&
+  alpha.noticed.some((x) => /Mentions:/.test(x)) &&
+  alpha.noticed.some((x) => /not found on pages checked/i.test(x)));
+check("draft engine v2: 3 scored variants, personal subjects, why notes",
+  alpha.draft.variants.length === 3 &&
+  new Set(alpha.draft.variants.map((v) => v.angle)).size === 3 &&
+  alpha.draft.variants.every((v) => v.score > 0 && v.why &&
+    v.subject.split(/\s+/).length <= 7 &&
+    !/^A quick question for/i.test(v.subject)) &&
+  alpha.draft.quality_score === Math.max(...alpha.draft.variants.map((v) => v.score)) &&
+  /specific proven detail|open loop|easy yes\/no/i.test(alpha.draft.quality_notes));
+check("fallback draft uses niche money language + specific offering",
+  /table bookings|orders|guests/i.test(alpha.draft.body) &&
+  /jollof|tilapia|family platters|High Street|Nigerian/i.test(alpha.draft.body) &&
+  alpha.draft.body.split(/\s+/).length >= 50);
+
 // 3-tick enforcement + approval = ready, nothing sent
 const alphaDraftId = alpha.draft.id;
 check("approve without all 3 ticks refused",
@@ -768,6 +833,16 @@ const edited = await call(`/api/drafts/${alphaDraftId}`,
 check("editing an approved draft sends it back to draft",
   edited.data.businesses.find((b) => b.name === "Alpha Eats")
     .draft.status === "draft");
+await call(`/api/drafts/${alphaDraftId}/approve`, { method: "POST",
+  cookie: relogin.cookie,
+  body: { still_open: true, independent: true, right_person: true } });
+const regenApproved = await call(`/api/drafts/${alphaDraftId}/regenerate`,
+  { method: "POST", cookie: relogin.cookie, body: { angle: "shorter" } });
+check("regenerating an approved draft returns it to draft",
+  regenApproved.status === 200 &&
+  regenApproved.data.businesses.find((b) => b.name === "Alpha Eats")
+    .draft.status === "draft" &&
+  regenApproved.data.draft.angle === "shorter");
 await call(`/api/drafts/${alphaDraftId}/approve`, { method: "POST",
   cookie: relogin.cookie,
   body: { still_open: true, independent: true, right_person: true } });
@@ -808,6 +883,32 @@ check("creator can reject own draft",
   rejected.data.businesses.find((b) => b.name === "Member Cafe")
     .draft.status === "rejected");
 
+// Regenerate: owner-of-draft only, angle choice, variant switching.
+const regenBeta = await call(`/api/drafts/${beta.draft.id}/regenerate`,
+  { method: "POST", cookie: relogin.cookie, body: { angle: "money_leak" } });
+const betaAfterRegen = regenBeta.data.businesses.find((b) => b.name === "Beta Bites");
+check("regenerate money-leak: fresh scored variants, still draft, nothing sent",
+  regenBeta.status === 200 && betaAfterRegen.draft.status === "draft" &&
+  betaAfterRegen.draft.variants.length === 3 &&
+  betaAfterRegen.draft.variants.every((v) => v.angle === "money_leak") &&
+  betaAfterRegen.draft.quality_score > 0);
+check("member cannot regenerate owner's draft (404)",
+  (await call(`/api/drafts/${beta.draft.id}/regenerate`,
+    { method: "POST", cookie: member.cookie, body: { angle: "auto" } }))
+    .status === 404);
+const switched = await call(`/api/drafts/${beta.draft.id}`,
+  { method: "PATCH", cookie: relogin.cookie, body: { variant_index: 1 } });
+const betaSwitched = switched.data.businesses.find((b) => b.name === "Beta Bites");
+check("variant picker switches subject/body/angle/quality server-side",
+  switched.status === 200 &&
+  betaSwitched.draft.subject === betaAfterRegen.draft.variants[1].subject &&
+  betaSwitched.draft.body === betaAfterRegen.draft.variants[1].body &&
+  betaSwitched.draft.quality_score === betaAfterRegen.draft.variants[1].score);
+check("rejected draft cannot be regenerated",
+  (await call(`/api/drafts/${memberCafe.draft.id}/regenerate`,
+    { method: "POST", cookie: member.cookie, body: { angle: "auto" } }))
+    .status === 400);
+
 // Need filter
 const needRun = await call("/api/research/run", { method: "POST",
   cookie: relogin.cookie,
@@ -827,27 +928,94 @@ check("own niche searches by name/tags, kept with draft",
   ownRun.data.businesses.some((b) => b.name === "Bristol Wedding Cakes" &&
     b.niche === "wedding cake makers"));
 
+// Rich London restaurant fixture: deeper signals + solid fallback.
+const londonRun = await call("/api/research/run", { method: "POST",
+  cookie: relogin.cookie,
+  body: { niche: "Restaurants", city: "London", country: "United Kingdom", count: 5 } });
+const camden = londonRun.data.businesses.find((b) => b.name === "Camden Jollof House");
+check("London fixture: menu/about/contact signals proven and shown",
+  londonRun.status === 200 && !!camden &&
+  camden.research_signals.offerings.some((x) => /smoky jollof/i.test(x)) &&
+  camden.research_signals.location.street === "214 Camden High Street" &&
+  /11:00 to 22:00/.test(camden.research_signals.opening_hours) &&
+  camden.research_signals.pages_checked.length >= 4 &&
+  camden.noticed.some((x) => /Camden High Street/.test(x)));
+check("London fixture: personalized subject/body, variants, quality",
+  camden.draft.variants.length === 3 &&
+  camden.draft.quality_score >= 70 &&
+  !/^A quick question for/i.test(camden.draft.subject) &&
+  /jollof|suya|tilapia|Camden/i.test(camden.draft.subject + " " + camden.draft.body) &&
+  /table bookings|orders|guests/i.test(camden.draft.body));
+console.log("EXAMPLE_DRAFT_SUBJECT: " + camden.draft.subject);
+console.log("EXAMPLE_DRAFT_BODY:\n" + camden.draft.body);
+
 // AI drafting when env.AI exists; fallback when it fails
-env.AI = { run: async () => ({ response:
-  "Hello Bath Buns team, I help bakeries in Bath get more orders online. " +
-  "I could not find a website for you. That may mean new customers cannot " +
-  "check you first. Where do your customers find you today?" }) };
+const aiModelsUsed = [];
+env.AI = { run: async (model) => {
+  aiModelsUsed.push(model);
+  return { response: JSON.stringify({ variants: [
+    { angle: "observation", subject: "A quick question for Bath Buns",
+      body: "Hello Bath Buns team, guaranteed results at https://spam.example. " +
+        "Buy now and double your sales today with this amazing offer for Bath bakeries everywhere now please?" },
+    { angle: "observation", subject: "Bath Buns orders?",
+      body: "Hello Bath Buns team — I checked bakeries in Bath and could not find a website for Bath Buns in the listing. " +
+        "That may mean people who want cakes or bread check a rival first, especially when they search on phones. " +
+        "I can show the one simple page I would start with, using only what I found. " +
+        "Want me to send the one-page check for Bath Buns?" },
+    { angle: "money_leak", subject: "Bath cake orders?",
+      body: "Hello Bath Buns team, one possible leak is simple: I could not find a website for you when I checked Bath bakeries. " +
+        "Orders often start with a quick phone search, and no page to check may send some buyers elsewhere. " +
+        "A small page with your bakes, location and contact path may help. " +
+        "Shall I show you where an order enquiry may be leaking?" },
+  ] }) };
+} };
 const aiRun = await call("/api/research/run", { method: "POST",
   cookie: relogin.cookie,
   body: { niche: "Bakeries", city: "Bath", count: 5 } });
 const bathBuns = aiRun.data.businesses.find((b) => b.name === "Bath Buns");
-check("Workers AI draft used when binding present (+ sign-off/opt-out)",
-  bathBuns.draft.body.startsWith("Hello Bath Buns team, I help bakeries") &&
-  bathBuns.draft.body.includes('Reply "no thanks"'));
-env.AI = { run: async () => { throw new Error("ai down"); } };
+check("Workers AI JSON variants: primary 70B model, invalid rejected, best scored chosen",
+  aiModelsUsed[0] === "@cf/meta/llama-3.3-70b-instruct-fp8-fast" &&
+  bathBuns.draft.variants.length === 3 &&
+  bathBuns.draft.variants.some((v) => v.source === "ai") &&
+  !bathBuns.draft.body.includes("guaranteed") &&
+  !bathBuns.draft.body.includes("spam.example") &&
+  bathBuns.draft.body.includes('Reply "no thanks"') &&
+  bathBuns.draft.quality_score > 0);
+const modelFallbacks = [];
+env.AI = { run: async (model) => {
+  modelFallbacks.push(model);
+  if (model.includes("llama-3.3")) throw new Error("primary down");
+  return { response: JSON.stringify({ variants: [
+    { angle: "helpful", subject: "Kent Cakes orders?",
+      body: "Hello Kent Cakes team — a helpful thought from checking bakeries in Kent. " +
+        "I could not find a website for Kent Cakes in the listing I checked. " +
+        "That may mean cake buyers who search on phones choose a bakery they can check first. " +
+        "I can map one simple page with your bakes and contact path. " +
+        "Would a short sample page help you judge it?" },
+  ] }) };
+} };
 const fallbackRun = await call("/api/research/run", { method: "POST",
   cookie: relogin.cookie,
   body: { niche: "Bakeries", city: "Kent", count: 5 } });
 const kentCakes = fallbackRun.data.businesses
   .find((b) => b.name === "Kent Cakes");
-check("AI failure falls back to built-in unique draft",
-  kentCakes.draft.body.includes("could not find a website") &&
+check("AI model fallback: Llama fails, Gemma answers, variants filled + scored",
+  modelFallbacks[0].includes("llama-3.3") &&
+  modelFallbacks[1] === "@cf/google/gemma-4-26b-a4b-it" &&
+  kentCakes.draft.variants.length === 3 &&
+  kentCakes.draft.variants.some((v) => v.source === "ai") &&
   kentCakes.draft.body.includes('Reply "no thanks"'));
+env.AI = { run: async () => { throw new Error("ai down"); } };
+const deterministicRun = await call("/api/research/run", { method: "POST",
+  cookie: relogin.cookie,
+  body: { niche: "Bakeries", city: "Cambridge", count: 5 } });
+const cambridgeCrumb = deterministicRun.data.businesses
+  .find((b) => b.name === "Cambridge Crumb");
+check("all AI fails: deterministic niche-smart fallback still scored",
+  cambridgeCrumb.draft.variants.length === 3 &&
+  cambridgeCrumb.draft.variants.every((v) => v.source === "fallback") &&
+  cambridgeCrumb.draft.body.includes("could not find a website") &&
+  /orders|customers|bakes/i.test(cambridgeCrumb.draft.body));
 delete env.AI;
 
 // Large count batches at 50, duplicates excluded on re-run
@@ -1022,6 +1190,9 @@ await call(`/api/follow-ups/${fu3.id}/approve`,
 const fuSend = await call(`/api/follow-ups/${fu3.id}/send`,
   { method: "POST", cookie: relogin.cookie,
     body: { gmail_account_id: ownerGmail.id } });
+check("follow-up day 3: observation/value angle, original subject thread",
+  /useful detail/i.test(fu3.body) && !/^Hello .*just checking in/i.test(fu3.body) &&
+  fu3.subject.startsWith("Re: ") && /Alpha Eats|jollof|tilapia/i.test(fu3.body));
 check("approved follow-up sends via chosen Gmail",
   fuSend.status === 200 && /Follow-up sent/.test(fuSend.data.message) &&
   DB._raw.prepare("SELECT status FROM follow_ups WHERE id = ?")
@@ -1197,13 +1368,23 @@ const draftsBefore = DB._raw.prepare(
   "SELECT COUNT(*) AS n FROM drafts").get().n;
 const testAi = await call("/api/test-ai", { method: "POST",
   cookie: relogin.cookie,
-  body: { niche: "Restaurants", business_name: "Sample Eats", city: "Leeds",
-          problem_id: "no_website", facts: "serves fresh food" } });
+  body: { niche: "Restaurants", business_name: "Sample Eats", city: "London",
+          problem_id: "not_phone_friendly",
+          detail: "Homepage has no mobile viewport.",
+          facts: "serves fresh Nigerian food",
+          offerings: "smoky jollof rice, suya skewers, family platters",
+          street: "214 Camden High Street", angle: "auto" } });
 check("test the AI drafts a labelled test, saves nothing",
   testAi.status === 200 && testAi.data.test === true &&
   /nothing was saved/.test(testAi.data.message) &&
   testAi.data.body.includes("Sample Eats") &&
   DB._raw.prepare("SELECT COUNT(*) AS n FROM drafts").get().n === draftsBefore);
+check("test the AI shows variants, scores, why + noticed signals",
+  testAi.data.variants.length === 3 &&
+  testAi.data.variants.every((v) => v.score > 0 && v.why) &&
+  testAi.data.quality_score > 0 && !!testAi.data.quality_notes &&
+  testAi.data.noticed.some((x) => /jollof|Camden/i.test(x)) &&
+  /jollof|suya|Camden|Sample Eats/i.test(testAi.data.subject + " " + testAi.data.body));
 
 // Feedback, ideas CRUD, lessons.
 const fb = await call("/api/feedback", { method: "POST", cookie: member.cookie,

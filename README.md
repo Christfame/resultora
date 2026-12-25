@@ -32,7 +32,7 @@ Cloudflare Worker (worker.js)
      /api/gmail/connect, /api/gmail/callback,
      /api/do-not-contact, /api/settings,
      /api/ideas, /api/businesses, /api/research/run,
-     /api/drafts/:id (edit), /api/drafts/:id/approve|reject|send,
+     /api/drafts/:id (edit), /api/drafts/:id/approve|reject|send|regenerate,
      /api/follow-ups, /api/replies, /api/replies/check,
      /api/reports, /api/dashboard, /api/free-check, /api/test-ai,
      /api/feedback, /api/lessons, /api/me/password|sessions
@@ -129,13 +129,21 @@ How a run works:
    website domain or name+city), on the permanent do-not-contact
    list, or no email and no website — each exclusion is counted
    with its reason in the run summary (found / kept / left out).
-3. The business's **own website** (homepage + a linked contact page)
-   is checked with timeouts, capped size, and an SSRF guard (only
-   public http/https; localhost/private/metadata hosts and unsafe
-   redirects are never fetched): website missing or not opening, no
-   mobile viewport (not phone-friendly), no contact form and no
-   public email, no social links, no booking/order link where the
-   niche needs one, old copyright year.
+3. The business's **own website** (homepage + up to four linked
+   contact/menu/services/about/booking/pricing/proof pages on the
+   same site) is checked with timeouts, capped size, and an SSRF
+   guard (only public http/https; localhost/private/metadata hosts
+   and unsafe redirects are never fetched): website missing or not
+   opening, no mobile viewport (not phone-friendly), no contact
+   form and no public email, no social links, no booking/order
+   link where the niche needs one, old copyright year. It also
+   stores compact **proven research signals** — specific
+   offerings/services/menu items mentioned, headings, street/city,
+   opening hours, phone presence, social links present/not found,
+   booking/order and contact paths, copyright year, title,
+   description and snippets — shown on the card as **“What
+   Resultora noticed.”** Absence always means “not found on pages
+   checked,” never a claim about everywhere.
 4. A public email is taken **only** from the business's website
    (shown with the page and the words around it) or from the
    open-data listing (labelled as such). **Emails are never guessed.**
@@ -147,18 +155,37 @@ How a run works:
    one name, unconfirmed identity, or no email yet. Identity
    confidence comes from name/city matching between listing and
    website.
-6. Each kept business gets a **unique draft** built from its own
-   proven detail, city, niche and what it does (website
-   title/description): short, warm, simple English, cost framed
-   with "may", one easy closing question, no price/service
-   list/buy links/false praise, sign-off with the sender's first
-   name, business name/address, and the opt-out line
-   `Not interested? Reply "no thanks" and I won't write again.`
-   If the Workers AI binding (`AI`) exists, the model drafts from
-   the proven facts only under a strict prompt, with the built-in
-   draft writer as fallback if AI is absent, fails, or breaks the
-   rules. The fallback still varies by detail/niche/city/facts —
-   it is never a name-swap template.
+6. Each kept business gets **draft engine v2**: a niche agent with
+   knowledge for all 10 niche groups (how that niche makes money,
+   where enquiries leak, what the owner cares about, believable
+   first offer, words to use/avoid, subject patterns and
+   low-friction CTA questions) plus per-problem angles. It writes
+   up to **3 variants** — Observation-led, Money-leak and
+   Helpful-question — in one Workers AI JSON call when the `AI`
+   binding exists. Default model is
+   `@cf/meta/llama-3.3-70b-instruct-fp8-fast`, falling back to
+   `@cf/google/gemma-4-26b-a4b-it`, then to the deterministic
+   built-in writer; `AI_MODEL` still overrides the first model
+   tried. Every variant is validated (50–110 words before
+   sign-off, exactly one question, personalised subject of at
+   most 7 words, business name + one specific proven signal, no
+   links/prices/guarantees/false praise/jargon/invented numbers;
+   General drafts claim nothing unproven) and scored with a
+   rubric: specific personalisation, curiosity/open loop,
+   clarity, low-friction CTA and credibility, minus spam-trigger
+   penalties. The best variant becomes the draft; all variants,
+   scores and “why it may get a reply” notes are stored and shown,
+   with a **variant picker** and **Regenerate** (Auto /
+   Observation-led / Money-leak / Helpful-question / Shorter).
+   Structure: specific observation opening, one proven problem,
+   possible cost in niche money language framed with “may”, a
+   tiny next step (free one-page check/sample) or one easy
+   question, optional honest P.S., then the unchanged sign-off
+   and opt-out. The deterministic fallback uses the same niche
+   knowledge, signals, subjects and scoring, so quality does not
+   collapse without AI. Follow-ups use new angles by stage
+   (observation/value, money-leak, close-the-loop) and reply
+   drafts keep the spec-exact answers while using niche context.
 7. Drafts are editable. **Approve requires ticking still open,
    independent, and right person** — enforced on the server.
    Approved = ready to send. The sender then chooses which of
@@ -196,9 +223,12 @@ Follow-ups. `GET /api/health` reports `step: "complete"`,
 **Honest limits:** OpenStreetMap coverage varies by city and niche —
 some niches (e.g. authors, backflow testing) are thin in OSM and
 may return few or no businesses until the Overture pipeline lands.
-Website checks read only the homepage and one contact page, so
-"no booking/social/contact" means "not found on the pages checked"
-(the proof says exactly that). One run researches at most 50
+Website checks read the homepage and up to four useful linked
+same-site pages, so "no booking/social/contact" means "not found
+on the pages checked" (the proof and signals say exactly that).
+Draft quality scores are a writing rubric, not a promise of
+replies; a person must still read, tick the three checks, approve
+and tap Send. One run researches at most 50
 businesses and may keep fewer after exclusions/need filtering.
 
 
@@ -241,8 +271,10 @@ businesses and may keep fewer after exclusions/need filtering.
   Counts only — no member sees another's Gmails.
 - **Free check:** enter a website, get the same checks as a
   simple one-page report to copy or print.
-- **Test the AI:** sample niche/detail → draft preview, clearly
-  labelled test; nothing saved or sent.
+- **Test the AI:** sample niche/detail/offerings/street/angle →
+  all draft variants with quality scores, why-it-may-get-a-reply
+  notes and noticed signals, clearly labelled test; nothing saved
+  or sent.
 - **Feedback:** members submit; the owner sees all and marks done.
 - **Settings:** services list, owner-approved AI lessons
   (add/undo, used in AI draft prompts), password change,

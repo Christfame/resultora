@@ -308,6 +308,7 @@ const SCHEMA_STATEMENTS = [
      check_first INTEGER NOT NULL DEFAULT 0,
      check_first_reason TEXT NOT NULL DEFAULT '',
      checks TEXT NOT NULL DEFAULT '{}',
+     research_signals TEXT NOT NULL DEFAULT '{}',
      website_title TEXT NOT NULL DEFAULT '',
      website_description TEXT NOT NULL DEFAULT '',
      status TEXT NOT NULL DEFAULT 'new',
@@ -324,6 +325,10 @@ const SCHEMA_STATEMENTS = [
      body TEXT NOT NULL DEFAULT '',
      status TEXT NOT NULL DEFAULT 'draft'
        CHECK (status IN ('draft','approved','rejected')),
+     variants_json TEXT NOT NULL DEFAULT '[]',
+     angle TEXT NOT NULL DEFAULT '',
+     quality_score INTEGER NOT NULL DEFAULT 0,
+     quality_notes TEXT NOT NULL DEFAULT '',
      still_open INTEGER NOT NULL DEFAULT 0,
      independent INTEGER NOT NULL DEFAULT 0,
      right_person INTEGER NOT NULL DEFAULT 0,
@@ -457,6 +462,12 @@ const MIGRATION_STATEMENTS = [
   "ALTER TABLE oauth_states ADD COLUMN gmail_account_id TEXT",
   "ALTER TABLE drafts ADD COLUMN idea_id TEXT NOT NULL DEFAULT ''",
   "ALTER TABLE drafts ADD COLUMN idea_test INTEGER NOT NULL DEFAULT 0",
+  // Draft engine v2 + deeper proven research signals.
+  "ALTER TABLE businesses ADD COLUMN research_signals TEXT NOT NULL DEFAULT '{}'",
+  "ALTER TABLE drafts ADD COLUMN variants_json TEXT NOT NULL DEFAULT '[]'",
+  "ALTER TABLE drafts ADD COLUMN angle TEXT NOT NULL DEFAULT ''",
+  "ALTER TABLE drafts ADD COLUMN quality_score INTEGER NOT NULL DEFAULT 0",
+  "ALTER TABLE drafts ADD COLUMN quality_notes TEXT NOT NULL DEFAULT ''",
 ];
 
 // Create tables on first API use so deploy is one step.
@@ -1572,7 +1583,13 @@ async function fetchBusinessesFromSource({ niche, ownNiche, city, country, limit
       address: cleanText(address, 250),
       city: cleanText(t["addr:city"] || city, 120),
       brand: cleanText(t.brand || t.operator || "", 120),
-      openingHours: cleanText(t.opening_hours || "", 120),
+      openingHours: cleanText(t.opening_hours || "", 160),
+      street: cleanText([t["addr:housenumber"], t["addr:street"]]
+        .filter(Boolean).join(" "), 160),
+      cuisine: cleanText(t.cuisine || "", 120),
+      speciality: cleanText(t["healthcare:speciality"] || t.speciality || "", 120),
+      listingType: cleanText(t.amenity || t.shop || t.craft || t.office ||
+        t.tourism || t.leisure || t.healthcare || "", 80),
     };
   });
 }
@@ -1586,48 +1603,278 @@ const KNOWN_CHAINS = ["mcdonald", "kfc", "burger king", "subway", "starbucks",
   "domino", "pizza hut", "hilton", "marriott", "holiday inn", "ibis",
   "premier inn", "tesco", "aldi", "lidl", "spar", "shell", "bp "];
 
+const SOCIAL_NAMES = {
+  "facebook.com": "Facebook", "instagram.com": "Instagram",
+  "tiktok.com": "TikTok", "twitter.com": "X", "x.com": "X",
+  "youtube.com": "YouTube", "linkedin.com": "LinkedIn",
+};
+
+function uniqueClean(values, maxItems, maxLen = 120) {
+  const seen = new Set(), out = [];
+  for (const value of values || []) {
+    const text = cleanText(value, maxLen).replace(/\s+/g, " ").trim();
+    const key = normKey(text);
+    if (!text || !key || seen.has(key)) continue;
+    seen.add(key); out.push(text);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
+function extractHeadings(html) {
+  return uniqueClean([...String(html).matchAll(
+    /<h[1-3][^>]*>([\s\S]*?)<\/h[1-3]>/gi)].map((m) => stripTags(m[1])), 10, 100);
+}
+
+function extractOfferings(pages, businessName = "") {
+  const navWords = /^(home|about( us)?|contact( us)?|menu|services?|book( now)?|order( now)?|gallery|team|prices?|pricing|opening hours|find us|welcome|read more|learn more)$/i;
+  const values = [];
+  // List items are usually the real offerings/menu/services, so
+  // they outrank headings (which often repeat the business name).
+  for (const page of pages) {
+    values.push(...[...String(page.html).matchAll(/<li[^>]*>([\s\S]*?)<\/li>/gi)]
+      .map((m) => stripTags(m[1])));
+  }
+  for (const page of pages) {
+    values.push(...extractHeadings(page.html));
+    values.push(...[...String(page.html).matchAll(/<(?:strong|b)[^>]*>([\s\S]*?)<\/(?:strong|b)>/gi)]
+      .map((m) => stripTags(m[1])));
+  }
+  return uniqueClean(values.filter((v) => {
+    const text = cleanText(v, 90);
+    return text.length >= 4 && text.length <= 80 && !navWords.test(text) &&
+      normKey(text) !== normKey(businessName) &&
+      !/^(our|the) (menu|services|story|team)$/i.test(text) &&
+      !/@|https?:|www\.|copyright|privacy|cookie/i.test(text) &&
+      text.split(/\s+/).length <= 9;
+  }), 8, 80);
+}
+
+function extractOpeningHours(text) {
+  const clean = String(text || "").replace(/\s+/g, " ");
+  const match = clean.match(
+    /\b(?:mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)(?:\s*(?:-|–|to)\s*(?:mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?))?\s*:?\s*\d{1,2}(?::\d{2})?\s*(?:am|pm)?\s*(?:-|–|to)\s*\d{1,2}(?::\d{2})?\s*(?:am|pm)?/i) ||
+    clean.match(/\bopen(?:ing hours)?\s*:?\s*\d{1,2}(?::\d{2})?\s*(?:am|pm)\s*(?:-|–|to)\s*\d{1,2}(?::\d{2})?\s*(?:am|pm)/i);
+  return match ? cleanText(match[0], 100) : "";
+}
+
+function extractPhone(html, text) {
+  const tel = String(html).match(/href=["']tel:([^"']+)["']/i);
+  if (tel) return cleanText(decodeURIComponent(tel[1]), 60);
+  const match = String(text || "").match(
+    /(?:\+?\d[\d\s().-]{7,}\d)/);
+  const phone = match ? cleanText(match[0], 60) : "";
+  // Avoid treating years / prices / long ids as a phone number.
+  return phone.replace(/\D/g, "").length >= 9 ? phone : "";
+}
+
+function pageTypeFor(urlText, linkText = "") {
+  const hay = (urlText + " " + linkText).toLowerCase();
+  if (/contact|find-us|visit/.test(hay)) return "contact";
+  if (/menu|food|drink/.test(hay)) return "menu";
+  if (/service|treatment|class|course|what-we-do/.test(hay)) return "services";
+  if (/about|our-story|who-we-are/.test(hay)) return "about";
+  if (/book|reserve|appointment|order/.test(hay)) return "booking";
+  if (/price|pricing|fees/.test(hay)) return "pricing";
+  if (/team|gallery|portfolio|work/.test(hay)) return "proof";
+  return "page";
+}
+
+// Compact, proven-only signals. Absence is always phrased as
+// "not found on pages checked" in the UI/draft facts — never as a
+// claim that the business definitely lacks the thing everywhere.
+function buildResearchSignals(candidate, checks) {
+  const socialPresent = uniqueClean(checks.socialLinks || [], 8, 40);
+  const allSocial = [...new Set(Object.values(SOCIAL_NAMES))];
+  const offerings = uniqueClean([
+    ...(checks.offerings || []),
+    candidate.cuisine ? candidate.cuisine.replace(/;/g, ", ") + " food" : "",
+    candidate.speciality || "",
+  ], 8, 80);
+  const street = candidate.street ||
+    String(candidate.address || "").split(",")[0].trim();
+  const signals = {
+    pages_checked: checks.pagesChecked || [],
+    page_types: checks.pageTypes || [],
+    title: checks.title || "",
+    description: checks.description || "",
+    headings: checks.headings || [],
+    offerings,
+    location: {
+      address: candidate.address || "",
+      street: street || "",
+      city: candidate.city || "",
+    },
+    opening_hours: checks.openingHours || candidate.openingHours || "",
+    opening_hours_source: checks.openingHours ? "website"
+      : candidate.openingHours ? "open-data listing" : "",
+    phone: checks.phoneFound || candidate.phone || "",
+    phone_present: !!(checks.phoneFound || candidate.phone),
+    phone_source: checks.phoneFound ? "website"
+      : candidate.phone ? "open-data listing" : "",
+    social_present: socialPresent,
+    social_not_found: checks.websiteOpens
+      ? allSocial.filter((name) => !socialPresent.includes(name)) : [],
+    booking_present: !!checks.hasBooking,
+    contact_form_present: !!checks.hasContactForm,
+    public_email_present: !!(checks.emailFound || candidate.email),
+    copyright_year: checks.copyrightYear || null,
+    website_opens: !!checks.websiteOpens,
+    phone_friendly: checks.phoneFriendly,
+    snippets: checks.snippets || [],
+  };
+  signals.noticed = noticedFromSignals(signals, candidate);
+  return signals;
+}
+
+function noticedFromSignals(signals, candidate = {}) {
+  const s = signals || {};
+  const out = [];
+  if (s.offerings && s.offerings.length) {
+    out.push("Mentions: " + s.offerings.slice(0, 4).join(", ") + ".");
+  }
+  if (s.headings && s.headings.length) {
+    const heading = s.headings.find((h) =>
+      normKey(h) !== normKey(candidate.name || ""));
+    if (heading) out.push("Website heading: “" + heading + "”.");
+  }
+  if (s.location && (s.location.street || s.location.city)) {
+    out.push("Location found: " +
+      [s.location.street, s.location.city].filter(Boolean).join(", ") + ".");
+  }
+  if (s.opening_hours) out.push("Opening hours found: " + s.opening_hours + ".");
+  if (s.phone_present) out.push("A phone number is shown (" +
+    (s.phone_source || "found") + ").");
+  if (s.social_present && s.social_present.length) {
+    out.push("Social links found: " + s.social_present.join(", ") + ".");
+  } else if (s.website_opens) {
+    out.push("Social links not found on pages checked.");
+  }
+  if (s.website_opens) {
+    out.push(s.booking_present
+      ? "A booking/order path was found on pages checked."
+      : "Booking/order path not found on pages checked.");
+    out.push(s.contact_form_present || s.public_email_present
+      ? "A contact form or public email was found."
+      : "Contact form/public email not found on pages checked.");
+    if (s.phone_friendly === false) {
+      out.push("Homepage is not set up for phones (no mobile viewport).");
+    }
+    if (s.copyright_year) out.push("Newest copyright year found: " + s.copyright_year + ".");
+  } else if (candidate.website) {
+    out.push("Listed website did not open when checked.");
+  } else {
+    out.push("No website was listed in the open data checked.");
+  }
+  if (s.pages_checked && s.pages_checked.length) {
+    out.push("Pages checked: " + s.pages_checked.length + ".");
+  }
+  return uniqueClean(out, 9, 220);
+}
+
+function parseSignals(value, candidate = {}, checks = null) {
+  let signals = value;
+  if (typeof value === "string") {
+    try { signals = JSON.parse(value || "{}"); } catch { signals = {}; }
+  }
+  if (!signals || typeof signals !== "object" || !Object.keys(signals).length) {
+    if (checks) return buildResearchSignals(candidate, checks);
+    signals = {};
+  }
+  if (!Array.isArray(signals.noticed) || !signals.noticed.length) {
+    signals.noticed = noticedFromSignals(signals, candidate);
+  }
+  return signals;
+}
+
 async function researchWebsite(candidate) {
   const checks = {
     hasWebsite: !!candidate.website, websiteOpens: false,
     websiteBlocked: false, phoneFriendly: null, hasContactForm: false,
     hasSocial: false, hasBooking: false, copyrightYear: null,
     title: "", description: "", emailFound: null, pagesChecked: [],
+    pageTypes: [], headings: [], offerings: [], snippets: [],
+    socialLinks: [], phoneFound: "", openingHours: "",
   };
-  if (!candidate.website) return checks;
+  if (!candidate.website) {
+    checks.signals = buildResearchSignals(candidate, checks);
+    return checks;
+  }
   const home = await fetchPublicPage(candidate.website);
   checks.pagesChecked.push(candidate.website);
   if (!home.ok) {
     checks.websiteBlocked = !!home.blocked;
+    checks.signals = buildResearchSignals(candidate, checks);
     return checks;
   }
   checks.websiteOpens = true;
-  const pages = [home];
-  // One contact page if the homepage links to it (same site only).
-  const contactHref = [...home.html.matchAll(/href=["']([^"']+)["']/gi)]
-    .map((m) => m[1])
-    .find((href) => /contact/i.test(href));
-  if (contactHref) {
-    try {
-      const contactUrl = new URL(contactHref, home.url).toString();
-      if (domainOf(contactUrl) === domainOf(home.url) &&
-          contactUrl !== home.url) {
-        const contact = await fetchPublicPage(contactUrl);
-        checks.pagesChecked.push(contactUrl);
-        if (contact.ok) pages.push(contact);
-      }
-    } catch { /* ignore a bad link */ }
+  checks.pageTypes.push("home");
+  const pages = [{ ...home, type: "home" }];
+  // Follow a few useful same-site pages: contact, menu, services,
+  // about, booking/pricing/proof. Capped for Worker time; every
+  // hop still goes through the SSRF-guarded fetcher.
+  const linkScore = (type) => ({
+    contact: 100, menu: 92, services: 88, about: 82,
+    booking: 74, pricing: 64, proof: 54, page: 0,
+  }[type] || 0);
+  const seen = new Set([home.url]);
+  const links = [...home.html.matchAll(
+    /<a[^>]+href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi)]
+    .map((m) => {
+      try {
+        const url = new URL(m[1], home.url).toString();
+        const text = stripTags(m[2]);
+        return { url, text, type: pageTypeFor(url, text) };
+      } catch { return null; }
+    })
+    .filter((link) => link && linkScore(link.type) > 0 &&
+      domainOf(link.url) === domainOf(home.url) && !seen.has(link.url))
+    .sort((a, b) => linkScore(b.type) - linkScore(a.type));
+  const chosen = [];
+  const chosenTypes = new Set();
+  for (const link of links) {
+    if (seen.has(link.url)) continue;
+    // Prefer one page per type, then fill remaining slots.
+    if (chosenTypes.has(link.type) && chosen.length < 3) continue;
+    seen.add(link.url); chosenTypes.add(link.type); chosen.push(link);
+    if (chosen.length >= 4) break;
+  }
+  const extraPages = await Promise.all(chosen.map(async (link) => {
+    checks.pagesChecked.push(link.url);
+    const page = await fetchPublicPage(link.url);
+    return page.ok ? { ...page, type: link.type } : null;
+  }));
+  for (const page of extraPages) {
+    if (!page) continue;
+    pages.push(page);
+    checks.pageTypes.push(page.type);
   }
   const allHtml = pages.map((p) => p.html).join("\n");
+  const allText = stripTags(allHtml);
   checks.title = pageTitle(home.html);
   checks.description = pageDescription(home.html);
+  checks.headings = uniqueClean(
+    pages.flatMap((p) => extractHeadings(p.html)), 10, 100);
+  checks.offerings = extractOfferings(pages, candidate.name);
+  checks.snippets = uniqueClean([
+    checks.description,
+    ...checks.headings,
+    ...allText.split(/(?<=[.!?])\s+/).filter((sentence) =>
+      sentence.length >= 35 && sentence.length <= 180 &&
+      /(serve|offer|special|fresh|local|family|book|order|class|treatment|repair|quote|care|learn|shop|menu)/i.test(sentence)),
+  ], 6, 180);
   checks.phoneFriendly =
     /<meta[^>]+name=["']viewport["']/i.test(home.html);
   checks.hasContactForm = /<form[\s>]/i.test(allHtml);
-  checks.hasSocial = SOCIAL_HOSTS.some((h) =>
-    allHtml.toLowerCase().includes(h));
-  checks.hasBooking = BOOKING_WORDS.test(stripTags(allHtml)) ||
+  checks.socialLinks = uniqueClean(SOCIAL_HOSTS
+    .filter((h) => allHtml.toLowerCase().includes(h))
+    .map((h) => SOCIAL_NAMES[h]), 8, 40);
+  checks.hasSocial = checks.socialLinks.length > 0;
+  checks.hasBooking = BOOKING_WORDS.test(allText) ||
     /(calendly|opentable|resy|booksy|fresha|treatwell|mindbody)/i.test(allHtml);
-  const years = [...stripTags(allHtml).matchAll(
+  checks.phoneFound = extractPhone(allHtml, allText);
+  checks.openingHours = extractOpeningHours(allText);
+  const years = [...allText.matchAll(
     /(?:©|copyright)\s*(?:\d{4}\s*[-–]\s*)?(\d{4})/gi)]
     .map((m) => Number(m[1])).filter((y) => y >= 1990 && y <= 2100);
   checks.copyrightYear = years.length ? Math.max(...years) : null;
@@ -1635,6 +1882,7 @@ async function researchWebsite(candidate) {
     const found = extractEmail(page.html, page.url);
     if (found) { checks.emailFound = found; break; }
   }
+  checks.signals = buildResearchSignals(candidate, checks);
   return checks;
 }
 
@@ -1730,15 +1978,14 @@ function scoreBusiness({ label, problemId, hasEmail, confidence, checkFirst }) {
   return { score: Math.max(0, Math.min(95, score)), reasons };
 }
 
-// ---------- draft composer (AI if available, else fallback) ----------
-
-const OPT_OUT = 'Not interested? Reply "no thanks" and I won\'t write again.';
-
 function hashCode(text) {
   let h = 0;
-  for (let i = 0; i < text.length; i++) h = (h * 31 + text.charCodeAt(i)) | 0;
+  const value = String(text || "");
+  for (let i = 0; i < value.length; i++) h = (h * 31 + value.charCodeAt(i)) | 0;
   return Math.abs(h);
 }
+
+const OPT_OUT = 'Not interested? Reply "no thanks" and I won\'t write again.';
 
 function signOff(user, settings) {
   const first = String(user.name || "").trim().split(/\s+/)[0] || "there";
@@ -1749,88 +1996,725 @@ function signOff(user, settings) {
   return lines.join("\n");
 }
 
-// Deterministic fallback: varies by proven detail, niche, city,
-// what the business does, and a per-business variant — never a
-// name-swap template.
-function composeFallbackDraft(b, user, settings) {
-  const idea = ideaById(b.problemId);
-  const variant = hashCode(b.businessKey) % 3;
-  const what = b.websiteDescription
-    ? `I saw on your website that you ${b.websiteDescription
-        .replace(/^(we|our team)\s+/i, "").replace(/\.$/, "").toLowerCase()
-        .slice(0, 110)}.`
-    : "";
-  let body;
-  if (b.label === "General") {
-    const openings = [
-      `Hello ${b.name} team, I help small ${b.nicheLabel} businesses in places like ${b.city} get more customers online.`,
-      `Hello, I came across ${b.name} while looking at ${b.nicheLabel} businesses in ${b.city}.`,
-      `Hello ${b.name} team, I work with local businesses like yours in ${b.city} on getting more enquiries online.`,
-    ];
-    body = [openings[variant], what,
-      "I do not want to guess what you need, so can I ask one quick question?",
-      idea.question].filter(Boolean).join("\n\n");
-  } else {
-    const openings = [
-      `Hello ${b.name} team, I was looking at ${b.nicheLabel} businesses in ${b.city} and noticed one thing about yours.`,
-      `Hello, I found ${b.name} while researching ${b.nicheLabel} businesses in ${b.city}.`,
-      `Hello ${b.name} team, a quick note from someone who helps ${b.nicheLabel} businesses get more customers online.`,
-    ];
-    const detail = idea.detail({ ...b, copyrightYear: b.copyrightYear });
-    const cost = `That may mean ${idea.cost.charAt(0).toLowerCase()}${idea.cost.slice(1)}`;
-    body = [openings[variant], what, detail, cost, idea.question]
-      .filter(Boolean).join("\n\n");
-  }
-  return { subject: `A quick question for ${b.name}`,
-           body: body + "\n\n" + signOff(user, settings) };
+// ---------- niche-agent knowledge + draft engine v2 ----------
+//
+// The agent thinks like a careful cold-outreach writer for one
+// niche at a time: how the business makes money, where enquiries
+// leak, what the owner cares about, and the smallest believable
+// next step. It may use ONLY proven signals. A strong draft opens
+// with a specific observation, names one proven gap, frames the
+// possible cost in that niche's money language with "may", and
+// ends with one low-friction question. No hype, no invented proof.
+
+const NICHE_KNOWLEDGE = {
+  "Food and hospitality": {
+    money: "covers, table bookings, takeaway orders, functions and repeat local guests",
+    leak: "hungry people decide fast on phones; if menus, booking or ordering are hard to find, they choose the next place",
+    cares: "full tables at quiet times, fewer empty seats, and not paying commission on every order",
+    offer: "a free one-page check showing where phone visitors may drop off before booking or ordering",
+    use: ["table", "booking", "menu", "guests", "orders", "quiet nights"],
+    avoid: ["footfall", "synergy", "leverage", "brand journey"],
+    enquiry: "table bookings and orders",
+    ctas: [
+      "Want me to send the one-page check for {name}?",
+      "Shall I show you the one phone fix I would make first?",
+      "Would a short sample booking page help you judge it?",
+    ],
+    subjects: ["{name} phone bookings?", "Your {signal} page", "{city} diners on phones"],
+  },
+  "Property and home": {
+    money: "quote requests, booked jobs, repeat work and referrals from nearby homes",
+    leak: "people with an urgent job search on phones and call the first trusted firm that makes contact easy",
+    cares: "good local jobs, fewer time-wasting calls, and a diary filled with work worth doing",
+    offer: "a free one-page check of how a homeowner gets from search to a quote request",
+    use: ["quote", "job", "homeowner", "local", "call-out", "diary"],
+    avoid: ["pipeline", "disrupt", "growth hack", "leverage"],
+    enquiry: "quote requests and booked jobs",
+    ctas: [
+      "Want me to send the one-page check for {name}?",
+      "Shall I show you where a quote request may be leaking?",
+      "Would a sample quote page help you judge it?",
+    ],
+    subjects: ["{name} quote requests?", "Your {signal} enquiries", "{city} jobs on phones"],
+  },
+  "Health": {
+    money: "appointments, treatment plans, repeat visits and trusted referrals",
+    leak: "worried patients compare trust and ease of booking; friction or an old-looking site can send them elsewhere",
+    cares: "filled appointment books, calm patients, and fewer missed or late-cancelled slots",
+    offer: "a free one-page check of the path from search to a booked appointment",
+    use: ["appointment", "patients", "booking", "trust", "care"],
+    avoid: ["patients are suffering", "guaranteed bookings", "medical claims"],
+    enquiry: "appointments",
+    ctas: [
+      "Want me to send the one-page check for {name}?",
+      "Shall I show you the one booking fix I would make first?",
+      "Would a short sample appointment page help?",
+    ],
+    subjects: ["{name} appointments?", "Your {signal} booking path", "{city} patients on phones"],
+  },
+  "Beauty and fitness": {
+    money: "booked chairs, classes, memberships, packages and repeat clients",
+    leak: "clients book in the moment on phones; if prices, times or booking are unclear, another salon or gym wins",
+    cares: "full chairs and classes, fewer no-shows, and regulars who rebook without chasing",
+    offer: "a free one-page check showing where phone clients may stop before booking",
+    use: ["chair", "class", "clients", "rebook", "appointments"],
+    avoid: ["glow-up guarantees", "viral", "influencer", "hustle"],
+    enquiry: "bookings and rebookings",
+    ctas: [
+      "Want me to send the one-page check for {name}?",
+      "Shall I show you the one booking fix I would make first?",
+      "Would a sample booking page help you judge it?",
+    ],
+    subjects: ["{name} bookings?", "Your {signal} clients", "{city} clients on phones"],
+  },
+  "Professional": {
+    money: "qualified enquiries, consultations, retainers and referrals",
+    leak: "serious buyers check credibility first; weak contact paths lose the few enquiries worth having",
+    cares: "the right clients, trust, and less time on poor-fit enquiries",
+    offer: "a free one-page check of how a serious buyer moves from first look to enquiry",
+    use: ["enquiry", "consultation", "clients", "trust", "clear next step"],
+    avoid: ["thought leadership", "synergy", "disrupt", "10x"],
+    enquiry: "qualified enquiries",
+    ctas: [
+      "Want me to send the one-page check for {name}?",
+      "Shall I show you where a good enquiry may be leaking?",
+      "Would a short sample enquiry page help?",
+    ],
+    subjects: ["{name} enquiries?", "Your {signal} first impression", "{city} clients checking you"],
+  },
+  "Education": {
+    money: "enrolments, trial lessons, term fees and parent referrals",
+    leak: "parents compare safety, clarity and ease of asking; unclear pages lose enquiries before a visit",
+    cares: "full classes, confident parents, and enquiries that turn into visits",
+    offer: "a free one-page check of the parent journey from search to enquiry",
+    use: ["parents", "classes", "enquiries", "visits", "places"],
+    avoid: ["guaranteed grades", "pressure tactics", "funnel"],
+    enquiry: "parent enquiries and enrolments",
+    ctas: [
+      "Want me to send the one-page check for {name}?",
+      "Shall I show you where a parent enquiry may stop?",
+      "Would a sample enquiry page help you judge it?",
+    ],
+    subjects: ["{name} parent enquiries?", "Your {signal} places", "{city} parents on phones"],
+  },
+  "Creative": {
+    money: "booked dates, commissions, ticket or book sales, and repeat clients",
+    leak: "buyers need to see the work and ask fast; if examples or contact paths are buried, the date goes elsewhere",
+    cares: "the right bookings, being judged on the work, and fewer vague enquiries",
+    offer: "a free one-page check showing how a buyer moves from your work to an enquiry",
+    use: ["bookings", "dates", "work", "enquiries", "sample"],
+    avoid: ["viral", "exposure", "personal brand guru"],
+    enquiry: "booked dates and commissions",
+    ctas: [
+      "Want me to send the one-page check for {name}?",
+      "Shall I show you the one enquiry fix I would make first?",
+      "Would a short sample page help you judge it?",
+    ],
+    subjects: ["{name} bookings?", "Your {signal} enquiries", "{city} buyers checking work"],
+  },
+  "Shops and auto": {
+    money: "sales, test drives, repair bookings, repeat customers and higher basket value",
+    leak: "shoppers check stock, trust and contact options on phones; friction sends them to a competitor or marketplace",
+    cares: "sales without heavy fees, repeat local customers, and enquiries that are ready to buy",
+    offer: "a free one-page check of how a phone shopper gets from looking to buying or booking",
+    use: ["customers", "sales", "stock", "booking", "repeat buyers"],
+    avoid: ["footfall", "omnichannel", "synergy", "flash-sale hype"],
+    enquiry: "sales and bookings",
+    ctas: [
+      "Want me to send the one-page check for {name}?",
+      "Shall I show you where a phone buyer may drop off?",
+      "Would a short sample product page help?",
+    ],
+    subjects: ["{name} phone buyers?", "Your {signal} sales path", "{city} shoppers on phones"],
+  },
+  "Community": {
+    money: "visitors, members, donations, volunteers and people finding help or a welcome",
+    leak: "people look quietly online first; unclear times, giving or contact paths can stop a first step",
+    cares: "welcome, trust, clear information, and support that is easy to give",
+    offer: "a free one-page check of how a first-time visitor finds times, contact or giving options",
+    use: ["visitors", "welcome", "giving", "community", "clear times"],
+    avoid: ["sales funnel", "conversion pressure", "guilt language"],
+    enquiry: "visitors, donations and volunteers",
+    ctas: [
+      "Want me to send the one-page check for {name}?",
+      "Shall I show you the one visitor fix I would make first?",
+      "Would a short sample visitor page help?",
+    ],
+    subjects: ["{name} first visits?", "Your {signal} welcome path", "{city} visitors on phones"],
+  },
+  "Commercial services": {
+    money: "compliance contracts, repeat inspections, urgent call-outs and facility-manager trust",
+    leak: "facility buyers need proof, clarity and fast contact; weak pages lose contract enquiries to better-presented rivals",
+    cares: "contract work, repeat testing dates, and enquiries from serious sites",
+    offer: "a free one-page check of how a facility buyer moves from search to a quote or retest request",
+    use: ["contracts", "compliance", "retest", "facility", "quote"],
+    avoid: ["fear tactics", "guaranteed compliance", "synergy"],
+    enquiry: "contract and retest enquiries",
+    ctas: [
+      "Want me to send the one-page check for {name}?",
+      "Shall I show you where a contract enquiry may leak?",
+      "Would a sample quote page help you judge it?",
+    ],
+    subjects: ["{name} contract enquiries?", "Your {signal} quote path", "{city} facilities checking suppliers"],
+  },
+};
+
+const PROBLEM_ANGLES = {
+  no_website: {
+    observation: "there is no website in the listing I checked",
+    money: "people who want to check you before they call may choose a rival they can see first",
+    fix: "one simple page with what you offer, where you are, and how to enquire",
+  },
+  website_down: {
+    observation: "the listed website did not open when I checked",
+    money: "a dead page can turn ready buyers away before they ever reach you",
+    fix: "repair the page and make the contact path obvious",
+  },
+  not_phone_friendly: {
+    observation: "the homepage is not set up for phones, so it stays tiny on a mobile screen",
+    money: "phone visitors may leave before they book, call or ask",
+    fix: "make the first phone screen clear, readable and tappable",
+  },
+  no_contact_way: {
+    observation: "I could not find a contact form or public email on the pages checked",
+    money: "after-hours questions may never reach you",
+    fix: "add one simple enquiry path and reply to it fast",
+  },
+  no_booking: {
+    observation: "I could not find a booking or order path on the pages checked",
+    money: "people ready at night or on weekends may book elsewhere",
+    fix: "let customers start a booking online, then confirm personally",
+  },
+  outdated: {
+    observation: "the site still shows an old copyright year",
+    money: "visitors may wonder if you are still open or taking work",
+    fix: "refresh the proof, dates and contact details people check first",
+  },
+  no_social: {
+    observation: "I could not find social links on the pages checked",
+    money: "happy customers may have no easy way to follow, share or return",
+    fix: "connect the places customers already use to the website",
+  },
+  general: {
+    observation: "",
+    money: "the leak is unknown, so the honest move is to ask",
+    fix: "find the one step where enquiries slow down",
+  },
+};
+
+const DRAFT_ANGLES = ["observation", "money_leak", "helpful"];
+const ANGLE_LABELS = {
+  observation: "Observation-led",
+  money_leak: "Money-leak",
+  helpful: "Helpful-question",
+  shorter: "Shorter",
+  auto: "Auto",
+};
+
+function nicheGroupFor(b) {
+  if (b.nicheGroup && NICHE_KNOWLEDGE[b.nicheGroup]) return b.nicheGroup;
+  const known = nicheByName(b.nicheLabel || b.niche);
+  if (known) return known.group;
+  const hay = normKey((b.nicheLabel || b.niche || "") + " " +
+    ((b.signals && b.signals.offerings) || []).join(" "));
+  const rules = [
+    ["Food and hospitality", /restaurant|cafe|bakery|cater|hotel|food|menu|bar|pub/],
+    ["Property and home", /plumb|electric|roof|build|clean|garden|estate|property|interior/],
+    ["Health", /doctor|dent|clinic|physio|vet|pharmacy|care|health/],
+    ["Beauty and fitness", /salon|barber|spa|gym|beauty|fitness|hair/],
+    ["Professional", /law|account|insurance|consult|recruit|legal|tax/],
+    ["Education", /school|daycare|tutor|training|course|class/],
+    ["Creative", /author|photo|music|event|wedding|design/],
+    ["Shops and auto", /shop|boutique|jewel|furniture|store|car|mechanic/],
+    ["Community", /church|charity|community|donation/],
+    ["Commercial services", /fire|hvac|refrigeration|backflow|commercial|compliance/],
+  ];
+  const hit = rules.find(([, re]) => re.test(hay));
+  return hit ? hit[0] : "Professional";
 }
 
-async function composeDraft(env, b, user, settings, lessons = []) {
-  const fallback = composeFallbackDraft(b, user, settings);
-  if (!env.AI || typeof env.AI.run !== "function") return fallback;
+function knowledgeFor(b) {
+  return NICHE_KNOWLEDGE[nicheGroupFor(b)] || NICHE_KNOWLEDGE.Professional;
+}
+
+function draftSignals(b) {
+  if (b.signals) return parseSignals(b.signals, b);
+  return parseSignals({}, {
+    name: b.name, city: b.city, address: b.address || "",
+    phone: b.phone || "", website: b.website || "",
+  }, {
+    pagesChecked: [], pageTypes: [], title: b.websiteTitle || "",
+    description: b.websiteDescription || "", headings: [],
+    offerings: b.offerings || [], snippets: [],
+    socialLinks: [], hasBooking: false, hasContactForm: false,
+    emailFound: null, copyrightYear: b.copyrightYear || null,
+    websiteOpens: !!b.websiteTitle, phoneFriendly: null,
+    phoneFound: "", openingHours: b.openingHours || "",
+  });
+}
+
+function specificSignal(b, signals) {
+  const offering = (signals.offerings || []).find((v) =>
+    normKey(v) !== normKey(b.name) && v.length >= 4);
+  if (offering) return { text: offering, kind: "offering" };
+  const heading = (signals.headings || []).find((v) =>
+    normKey(v) !== normKey(b.name) && v.length >= 4);
+  if (heading) return { text: heading, kind: "heading" };
+  if (signals.location && signals.location.street) {
+    return { text: signals.location.street, kind: "street" };
+  }
+  if (signals.opening_hours) return { text: signals.opening_hours, kind: "hours" };
+  if (b.websiteDescription) {
+    return { text: cleanText(b.websiteDescription, 80), kind: "description" };
+  }
+  if (b.websiteTitle && normKey(b.websiteTitle) !== normKey(b.name)) {
+    return { text: b.websiteTitle, kind: "title" };
+  }
+  return { text: b.city || b.nicheLabel || "your area", kind: "city" };
+}
+
+function fillTemplate(text, b, signal) {
+  return String(text || "")
+    .replaceAll("{name}", b.name || "your business")
+    .replaceAll("{city}", b.city || "your city")
+    .replaceAll("{signal}", signal ? signal.text : (b.city || "website"));
+}
+
+function subjectVariants(b, signals, knowledge) {
+  const signal = specificSignal(b, signals);
+  const shortSignal = signal.text.split(/\s+/).slice(0, 3).join(" ");
+  const raw = [
+    ...knowledge.subjects.map((t) => fillTemplate(t, b, { text: shortSignal })),
+    `${b.name}: ${knowledge.enquiry.split(" and ")[0]}?`,
+    signal.kind === "street" ? `${signal.text} enquiries?` : "",
+    signal.kind === "offering" ? `Your ${shortSignal} page?` : "",
+    `${b.city} ${knowledge.enquiry.split(" and ")[0]}?`,
+  ];
+  return uniqueClean(raw.map((s) => s.replace(/\s+/g, " ").trim()), 8, 90)
+    .filter((s) => s.split(/\s+/).length <= 7 &&
+      !/^a quick question for/i.test(s));
+}
+
+const SPAM_WORDS = ["free!!!", "act now", "limited time", "guaranteed",
+  "risk-free", "winner", "cash bonus", "buy now", "urgent!!!",
+  "100%", "double your", "secret", "miracle"];
+const HYPE_WORDS = ["amazing", "incredible", "best in town", "world-class",
+  "game-changer", "revolutionary", "customers love", "everyone loves",
+  "award-winning", "top-rated", "busy", "popular"];
+const JARGON_WORDS = ["leverage", "synergy", "disrupt", "funnel",
+  "conversion rate", "omnichannel", "thought leadership", "growth hack"];
+
+function wordCount(text) {
+  return String(text || "").trim().split(/\s+/).filter(Boolean).length;
+}
+
+function signalTokens(b, signals) {
+  const values = [
+    b.name, b.city, b.nicheLabel, signals.title, signals.description,
+    ...(signals.offerings || []), ...(signals.headings || []),
+    signals.location && signals.location.street,
+    signals.opening_hours,
+    ...(signals.social_present || []),
+  ].filter(Boolean);
+  return uniqueClean(values.flatMap((v) =>
+    normKey(v).split(" ").filter((t) => t.length > 3)), 80, 40);
+}
+
+function validateDraftVariant(variant, b, signals, options = {}) {
+  const errors = [];
+  const subject = cleanText(variant && variant.subject, 160);
+  const body = String((variant && variant.body) || "").trim();
+  const words = wordCount(body);
+  const minWords = options.minWords || 50;
+  const maxWords = options.maxWords || 110;
+  if (!subject || subject.split(/\s+/).length > 7) errors.push("subject");
+  if (/^a quick question for/i.test(subject)) errors.push("generic_subject");
+  if (words < minWords || words > maxWords) errors.push("word_count");
+  if ((body.match(/\?/g) || []).length !== 1) errors.push("one_question");
+  if (/https?:\/\/|www\.|\b[a-z0-9-]+\.(com|co\.uk|org|net)\b/i.test(body)) {
+    errors.push("link");
+  }
+  if (/[$£€]\s?\d|\b\d+\s?(usd|gbp|eur|dollars|pounds)\b/i.test(body)) {
+    errors.push("price");
+  }
+  const lower = body.toLowerCase();
+  if (/guarantee|guaranteed|promise you|will double|will triple|risk-free/.test(lower)) {
+    errors.push("guarantee");
+  }
+  if (HYPE_WORDS.some((w) => lower.includes(w))) errors.push("false_praise");
+  if (JARGON_WORDS.some((w) => lower.includes(w))) errors.push("jargon");
+  if (!normKey(body).includes(normKey(b.name).split(" ")[0] || "")) {
+    errors.push("business_name");
+  }
+  const tokens = signalTokens(b, signals)
+    .filter((t) => !normKey(b.name).includes(t));
+  if (!tokens.some((t) => normKey(body).includes(t)) &&
+      !normKey(body).includes(normKey(b.city || ""))) {
+    errors.push("specific_signal");
+  }
+  const subjectTokens = [...signalTokens(b, signals),
+    ...normKey(knowledgeFor(b).enquiry).split(" ")];
+  if (!subjectTokens.some((t) => t.length > 3 && normKey(subject).includes(t))) {
+    errors.push("subject_personalization");
+  }
+  // Numbers must come from proven facts (copyright year / hours).
+  const factText = normKey(JSON.stringify(signals) + " " +
+    (b.problemProof || "") + " " + (b.copyrightYear || ""));
+  for (const n of body.match(/\b\d{2,}\b/g) || []) {
+    if (!factText.includes(n)) { errors.push("invented_number"); break; }
+  }
+  if (b.label === "General" &&
+      /(i noticed|i found|you have no|you do not have|your website is|not set up for phones|did not open|no website|no booking|no social|old copyright)/i.test(body)) {
+    errors.push("general_claim");
+  }
+  if (b.label === "True detail") {
+    const problemWords = {
+      no_website: /no website|could not find a website|website in the listing/,
+      website_down: /did not open|does not open|dead page|not loading/,
+      not_phone_friendly: /phone|mobile|tiny/,
+      no_contact_way: /contact form|public email|quick question|after-hours/,
+      no_booking: /booking|order|reserve|appointment/,
+      outdated: /copyright|old-looking|still open|outdated/,
+      no_social: /social|follow|share/,
+    }[b.problemId];
+    if (problemWords && !problemWords.test(lower)) errors.push("problem_missing");
+  }
+  const sentences = body.split(/[.!?]+/).map((x) => x.trim()).filter(Boolean);
+  const avg = sentences.length ? words / sentences.length : words;
+  if (avg > 24) errors.push("hard_to_read");
+  return { ok: errors.length === 0, errors, words };
+}
+
+function scoreDraftVariant(variant, b, signals) {
+  const subject = String(variant.subject || "");
+  const body = String(variant.body || "");
+  const lower = body.toLowerCase();
+  const tokens = signalTokens(b, signals)
+    .filter((t) => !normKey(b.name).includes(t));
+  const signalHits = tokens.filter((t) => normKey(body).includes(t)).length;
+  const personalization = Math.min(28,
+    8 + signalHits * 6 +
+    (normKey(body).includes(normKey(b.city || "")) ? 5 : 0) +
+    ((signals.offerings || []).some((o) =>
+      normKey(body).includes(normKey(o).split(" ")[0])) ? 7 : 0));
+  const curiosity = Math.min(20,
+    (/one (thing|leak|fix|gap|question)/i.test(body) ? 8 : 3) +
+    (/may|might|could/.test(lower) ? 5 : 0) +
+    (/^p\.?s\.?/im.test(body) ? 4 : 0) +
+    (subject.includes("?") ? 3 : 0));
+  const words = wordCount(body);
+  const sentences = body.split(/[.!?]+/).filter((x) => x.trim()).length || 1;
+  const clarity = Math.max(0, Math.min(20,
+    20 - Math.max(0, words - 95) / 3 -
+    Math.max(0, words / sentences - 18) -
+    JARGON_WORDS.filter((w) => lower.includes(w)).length * 5));
+  const cta = Math.min(15,
+    ((body.match(/\?/g) || []).length === 1 ? 7 : 0) +
+    (/want me|shall i|would .* help|send .*check|show you/i.test(body) ? 8 : 3));
+  const credibility = Math.max(0, Math.min(15,
+    15 - HYPE_WORDS.filter((w) => lower.includes(w)).length * 5 -
+    (/guarantee|promise|double your/i.test(body) ? 10 : 0) +
+    (/may|might|not found on pages checked/i.test(body) ? 2 : 0) - 2));
+  const spamPenalty = SPAM_WORDS.filter((w) =>
+    (subject + " " + body).toLowerCase().includes(w)).length * 8 +
+    ((subject.match(/!/g) || []).length > 1 ? 6 : 0) +
+    (subject === subject.toUpperCase() && /[A-Z]/.test(subject) ? 8 : 0);
+  const breakdown = {
+    personalization: Math.round(personalization),
+    curiosity: Math.round(curiosity),
+    clarity: Math.round(clarity),
+    low_friction_cta: Math.round(cta),
+    credibility: Math.round(credibility),
+    spam_penalty: spamPenalty,
+  };
+  const score = Math.max(0, Math.min(100,
+    breakdown.personalization + breakdown.curiosity + breakdown.clarity +
+    breakdown.low_friction_cta + breakdown.credibility - spamPenalty));
+  const notes = [];
+  if (breakdown.personalization >= 22) notes.push("Opens with a specific proven detail, so it does not read like a mass email.");
+  else notes.push("Personal detail is present, but a stronger offering/location hook could lift it.");
+  if (breakdown.curiosity >= 14) notes.push("One clear gap creates an open loop without hype.");
+  if (breakdown.low_friction_cta >= 13) notes.push("Ends with one easy yes/no next step.");
+  if (breakdown.clarity >= 16) notes.push("Short, plain English and easy to scan on a phone.");
+  if (spamPenalty) notes.push("Spam-trigger wording reduced the score.");
+  return { score, breakdown, notes: notes.join(" ") };
+}
+
+function finalizeVariants(rawVariants, b, user, settings, signals, requestedAngle) {
+  const seen = new Set();
+  const variants = [];
+  for (const raw of rawVariants || []) {
+    const angle = DRAFT_ANGLES.includes(raw.angle) ? raw.angle
+      : requestedAngle === "shorter" ? "observation" : "observation";
+    const core = String(raw.body || "").trim()
+      .replace(/\n\nThanks for reading,[\s\S]*$/i, "").trim();
+    const candidate = {
+      angle,
+      angle_label: ANGLE_LABELS[angle],
+      subject: cleanText(raw.subject, 160),
+      body: core,
+    };
+    const validation = validateDraftVariant(candidate, b, signals);
+    if (!validation.ok) continue;
+    const key = normKey(candidate.subject + " " + candidate.body);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const scored = scoreDraftVariant(candidate, b, signals);
+    variants.push({
+      ...candidate,
+      body: core + "\n\n" + signOff(user, settings),
+      score: scored.score,
+      quality_score: scored.score,
+      breakdown: scored.breakdown,
+      why: scored.notes,
+      quality_notes: scored.notes,
+      source: raw.source || "fallback",
+    });
+    if (variants.length >= 3) break;
+  }
+  variants.sort((a, b2) => b2.score - a.score);
+  return variants;
+}
+
+function problemSentence(b) {
   const idea = ideaById(b.problemId);
-  const facts = [
-    `Business: ${b.name}`, `City: ${b.city}`, `Niche: ${b.nicheLabel}`,
-    b.websiteTitle ? `Website title: ${b.websiteTitle}` : "",
-    b.websiteDescription ? `Website description: ${b.websiteDescription}` : "",
-    b.label === "True detail"
-      ? `Proven problem (only claim this): ${idea.title}. Proof: ${b.problemProof}`
-      : "No proven problem. Ask one general question only; claim nothing.",
-    `First question to end with: ${idea.question}`,
-  ].filter(Boolean).join("\n");
-  try {
-    const model = String(env.AI_MODEL || "@cf/google/gemma-4-26b-a4b-it");
-    const result = await Promise.race([
-      env.AI.run(model, {
-        messages: [
-          { role: "system", content:
-            "You write short, warm first outreach emails in very simple English. " +
-            "Use ONLY the proven facts given. Never invent clients, reviews, results, " +
-            "prices or promises. No price, no list of services, no links, no false praise. " +
-            "One problem or question, cost framed with 'may', end with the one easy question given. " +
-            "Write only the email body, no subject, no sign-off." +
-            (lessons.length
-              ? " Owner-approved lessons to follow: " + lessons.join(" | ")
-              : "") },
-          { role: "user", content: facts },
-        ],
-        max_tokens: 350,
-      }),
-      new Promise((_, reject) =>
-        setTimeout(() => reject(new Error("ai_timeout")), 12000)),
-    ]);
-    const text = String(
-      (result && (result.response ||
-        (result.choices && result.choices[0] &&
-         result.choices[0].message && result.choices[0].message.content))) || "")
-      .trim();
-    // Reject anything unsafe or off-brief; the fallback is honest.
-    if (!text || text.length > 2000 || !text.includes("?") ||
-        /https?:\/\/|www\.|\$\s?\d|£\s?\d|guarantee|double your/i.test(text)) {
-      return fallback;
+  if (b.problemId === "not_phone_friendly") {
+    return `I opened the ${b.name} homepage and it is not set up for phones, so the text stays tiny on a mobile screen.`;
+  }
+  if (b.problemId === "no_website") {
+    return `I looked for ${b.name} online and could not find a website in the listing I checked.`;
+  }
+  if (b.problemId === "outdated") {
+    return `The ${b.name} website still shows an old copyright year${b.copyrightYear ? " (" + b.copyrightYear + ")" : ""}, which can make visitors wonder if you are still open.`;
+  }
+  return idea.detail({ ...b, copyrightYear: b.copyrightYear });
+}
+
+function composeFallbackVariants(b, user, settings, requestedAngle = "auto") {
+  const signals = draftSignals(b);
+  const knowledge = knowledgeFor(b);
+  const idea = ideaById(b.problemId);
+  const angleInfo = PROBLEM_ANGLES[b.problemId] || PROBLEM_ANGLES.general;
+  const signal = specificSignal(b, signals);
+  const subjects = subjectVariants(b, signals, knowledge);
+  const cta = (i) => fillTemplate(
+    knowledge.ctas[(hashCode(b.businessKey || b.name) + i) % knowledge.ctas.length],
+    b, signal);
+  const signalPhrase = signal.kind === "offering"
+    ? `your ${signal.text}`
+    : signal.kind === "street"
+      ? `your ${signal.text} listing`
+      : signal.kind === "hours"
+        ? `your listed hours (${signal.text})`
+        : signal.kind === "heading"
+          ? `your “${signal.text}” heading`
+          : `${b.name} in ${b.city}`;
+  const shorter = requestedAngle === "shorter";
+  const angles = DRAFT_ANGLES.includes(requestedAngle)
+    ? [requestedAngle, requestedAngle, requestedAngle]
+    : DRAFT_ANGLES;
+  const bodies = angles.map((angle, i) => {
+    let parts;
+    if (b.label === "General") {
+      const question = knowledge.ctas[i % knowledge.ctas.length]
+        .includes("{name}")
+        ? `How do most ${knowledge.enquiry} reach ${b.name} today?`
+        : idea.question;
+      if (angle === "observation") {
+        parts = [
+          `Hello ${b.name} team — I found ${signalPhrase} while looking at ${String(b.nicheLabel).toLowerCase()} in ${b.city}.`,
+          `I do not want to guess where ${knowledge.enquiry} slow down for you, because the honest answer depends on how people find you now.`,
+          shorter ? "One quick question before I suggest anything." :
+            "A small fix only matters if it matches the way your customers already behave.",
+          question,
+        ];
+      } else if (angle === "money_leak") {
+        parts = [
+          `Hello ${b.name} team, ${signalPhrase} stood out when I checked ${b.nicheLabel} options in ${b.city}.`,
+          `For businesses like yours, money usually comes from ${knowledge.money}, and the leak is often one unclear step before enquiry.`,
+          shorter ? "I would rather ask than claim I found a problem." :
+            "I have not proven a gap on your pages, so I will not pretend that I have.",
+          question,
+        ];
+      } else {
+        parts = [
+          `Hello ${b.name} team — quick, helpful question from someone who studies how ${b.nicheLabel} businesses win ${knowledge.enquiry}.`,
+          `I saw ${signalPhrase}, and it made me wonder which step feels hardest today: being found, being trusted, or turning interest into contact.`,
+          shorter ? "Your answer would tell me if I can help." :
+            "If it is already working well, I will happily leave you in peace.",
+          question,
+        ];
+      }
+    } else if (angle === "observation") {
+      parts = [
+        `Hello ${b.name} team — I found ${signalPhrase} while checking ${String(b.nicheLabel).toLowerCase()} in ${b.city}.`,
+        problemSentence(b),
+        shorter
+          ? `That may cost ${knowledge.enquiry} when people decide quickly on phones.`
+          : `For ${String(b.nicheLabel).toLowerCase()}, that may mean fewer ${knowledge.enquiry}: ${angleInfo.money}, especially when people decide quickly on their phones.`,
+        cta(i),
+      ];
+    } else if (angle === "money_leak") {
+      parts = [
+        `Hello ${b.name} team, one possible leak stood out at ${signalPhrase}.`,
+        problemSentence(b),
+        shorter
+          ? `Each missed step may mean fewer ${knowledge.enquiry}.`
+          : `Your money likely comes from ${knowledge.money}; a gap like this may quietly send some of those people to the next option.`,
+        cta(i),
+      ];
+    } else {
+      parts = [
+        `Hello ${b.name} team — a helpful thought, not a pitch. I saw ${signalPhrase} and checked the path a customer takes.`,
+        problemSentence(b),
+        shorter
+          ? `The fix may be simple: ${angleInfo.fix}.`
+          : `The useful fix may be simple: ${angleInfo.fix}. I can show it on one page before you decide anything.`,
+        cta(i),
+      ];
     }
-    return { subject: fallback.subject,
-             body: text + "\n\n" + signOff(user, settings) };
+    if (!shorter && i === 0 && b.label === "True detail") {
+      parts.push(`P.S. I only used what I could prove from the pages checked.`);
+    }
+    return { angle, subject: subjects[i % subjects.length] || subjects[0],
+             body: parts.filter(Boolean).join("\n\n"), source: "fallback" };
+  });
+  return finalizeVariants(bodies, b, user, settings, signals, requestedAngle);
+}
+
+function composeFallbackDraft(b, user, settings, requestedAngle = "auto") {
+  const variants = composeFallbackVariants(b, user, settings, requestedAngle);
+  const best = variants[0];
+  return {
+    subject: best.subject, body: best.body, variants,
+    angle: requestedAngle === "shorter" ? "shorter" : best.angle,
+    quality_score: best.score, quality_notes: best.why,
+  };
+}
+
+const AI_PRIMARY_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
+const AI_FALLBACK_MODEL = "@cf/google/gemma-4-26b-a4b-it";
+
+function aiModels(env) {
+  return [...new Set([
+    env.AI_MODEL ? String(env.AI_MODEL) : "",
+    AI_PRIMARY_MODEL,
+    AI_FALLBACK_MODEL,
+  ].filter(Boolean))];
+}
+
+function aiResponseText(result) {
+  return String((result && (result.response ||
+    (result.choices && result.choices[0] &&
+     result.choices[0].message && result.choices[0].message.content))) || "")
+    .trim();
+}
+
+async function runWorkersAi(env, messages, maxTokens = 900, timeoutMs = 18000) {
+  if (!env.AI || typeof env.AI.run !== "function") {
+    throw new Error("ai_unavailable");
+  }
+  let lastError = null;
+  for (const model of aiModels(env)) {
+    try {
+      const result = await Promise.race([
+        env.AI.run(model, { messages, max_tokens: maxTokens, temperature: 0.55 }),
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error("ai_timeout")), timeoutMs)),
+      ]);
+      const text = aiResponseText(result);
+      if (text) return { text, model };
+      lastError = new Error("ai_empty");
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError || new Error("ai_failed");
+}
+
+function parseAiVariants(text) {
+  const cleaned = String(text || "")
+    .replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+  const start = cleaned.indexOf("{");
+  const end = cleaned.lastIndexOf("}");
+  if (start < 0 || end <= start) return [];
+  try {
+    const parsed = JSON.parse(cleaned.slice(start, end + 1));
+    const list = Array.isArray(parsed) ? parsed : parsed.variants;
+    if (!Array.isArray(list)) return [];
+    return list.slice(0, 3).map((v) => ({
+      angle: String(v.angle || "").toLowerCase().replace(/[\s-]+/g, "_"),
+      subject: cleanText(v.subject, 160),
+      body: String(v.body || "").trim(),
+      source: "ai",
+    }));
+  } catch {
+    return [];
+  }
+}
+
+async function composeDraft(env, b, user, settings, lessons = [],
+                            requestedAngle = "auto") {
+  const fallback = composeFallbackDraft(b, user, settings, requestedAngle);
+  if (!env.AI || typeof env.AI.run !== "function") return fallback;
+  const signals = draftSignals(b);
+  const knowledge = knowledgeFor(b);
+  const idea = ideaById(b.problemId);
+  const angleInfo = PROBLEM_ANGLES[b.problemId] || PROBLEM_ANGLES.general;
+  const facts = {
+    business: b.name,
+    city: b.city,
+    niche: b.nicheLabel,
+    niche_group: nicheGroupFor(b),
+    label: b.label,
+    proven_problem: b.label === "True detail"
+      ? { title: idea.title, proof: b.problemProof,
+          observation: angleInfo.observation, possible_cost: angleInfo.money,
+          smallest_fix: angleInfo.fix }
+      : null,
+    signals,
+    niche_knowledge: knowledge,
+    owner_lessons: lessons,
+  };
+  const angleInstruction = DRAFT_ANGLES.includes(requestedAngle)
+    ? `Write all 3 variants in the ${ANGLE_LABELS[requestedAngle]} angle, with different hooks and subjects. Set angle to "${requestedAngle}" for each.`
+    : requestedAngle === "shorter"
+      ? "Write 3 shorter variants (50-70 words each): one observation, one money_leak, one helpful."
+      : "Write exactly 3 variants: one observation, one money_leak, one helpful.";
+  try {
+    const { text, model } = await runWorkersAi(env, [
+      { role: "system", content:
+        "You are Resultora's niche outreach agent. Write cold emails that earn a reply by being specific, honest and easy to answer. " +
+        "Use ONLY proven facts in the JSON. Never invent clients, reviews, ratings, awards, years, popularity, prices, results or promises. " +
+        "Absence means 'not found on pages checked', not proof it exists nowhere. " +
+        "Each body: 50-110 words before sign-off, greeting with business name, specific observation first (never 'I was looking at businesses in city'), " +
+        "one proven problem or (General only) one niche-smart question, possible cost with 'may', tiny next step, exactly one question mark. " +
+        "No links, prices, service lists, false praise, guarantees, jargon or spam words. Subject: max 7 words, personalised with name/signal/city/enquiry, never 'A quick question for...'. " +
+        "Simple English. Optional P.S. only if it adds honest curiosity. Do not write sign-off or opt-out. " +
+        angleInstruction +
+        ' Return ONLY JSON: {"variants":[{"angle":"observation","subject":"...","body":"..."}]}' },
+      { role: "user", content: JSON.stringify(facts) },
+    ], 1100, 18000);
+    const aiVariants = finalizeVariants(
+      parseAiVariants(text), b, user, settings, signals, requestedAngle);
+    if (!aiVariants.length) return fallback;
+    // Fill to three choices with scored fallback variants if the
+    // model produced fewer valid options.
+    const merged = [...aiVariants];
+    for (const variant of fallback.variants) {
+      if (merged.length >= 3) break;
+      if (!merged.some((v) => normKey(v.body) === normKey(variant.body))) {
+        merged.push(variant);
+      }
+    }
+    merged.sort((a, b2) => b2.score - a.score);
+    const best = merged[0];
+    return {
+      subject: best.subject, body: best.body, variants: merged,
+      angle: requestedAngle === "shorter" ? "shorter" : best.angle,
+      quality_score: best.score, quality_notes: best.why,
+      model,
+    };
   } catch {
     return fallback;
   }
@@ -2004,6 +2888,10 @@ async function runResearch(db, env, user, input) {
       websiteTitle: item.checks.title,
       websiteDescription: item.checks.description,
       copyrightYear: item.checks.copyrightYear,
+      address: c.address, phone: c.phone, website: c.website,
+      openingHours: c.openingHours,
+      nicheGroup: niche ? niche.group : nicheGroupFor({ nicheLabel }),
+      signals: item.checks.signals || buildResearchSignals(c, item.checks),
     };
     const draft = await composeDraft(env, draftInput, user, settings, lessons);
     try {
@@ -2014,9 +2902,9 @@ async function runResearch(db, env, user, input) {
             email_proof_page, email_proof_snippet, source, source_id, label,
             problem_id, problem_title, problem_proof, proof_page, checked_at,
             score, score_reasons, confidence, check_first, check_first_reason,
-            checks, website_title, website_description, status,
+            checks, research_signals, website_title, website_description, status,
             created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?)`
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?)`
       ).bind(businessId, runId, user.id, c.businessKey, nicheLabel, c.name,
         c.city || input.city, input.country, c.address, c.phone, c.website,
         c.domain, item.email, item.emailSource, item.emailPage,
@@ -2035,6 +2923,7 @@ async function runResearch(db, env, user, input) {
           copyrightYear: item.checks.copyrightYear,
           pagesChecked: item.checks.pagesChecked,
         }),
+        JSON.stringify(draftInput.signals),
         item.checks.title, item.checks.description, now, now).run();
     } catch (err) {
       if (/unique|constraint/i.test(String(err && err.message))) {
@@ -2044,10 +2933,13 @@ async function runResearch(db, env, user, input) {
     }
     await db.prepare(
       `INSERT INTO drafts (id, business_id, created_by, subject, body,
-         status, idea_id, idea_test, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?)`
+         status, idea_id, idea_test, variants_json, angle,
+         quality_score, quality_notes, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?)`
     ).bind(crypto.randomUUID(), businessId, user.id, draft.subject,
            draft.body, item.problemId, keptIndex % 5 === 0 ? 1 : 0,
+           JSON.stringify(draft.variants || []), draft.angle || "",
+           draft.quality_score || 0, draft.quality_notes || "",
            now, now).run();
     saved.push(businessId);
   }
@@ -2091,9 +2983,22 @@ function publicRun(row) {
 }
 
 function publicBusiness(row, user) {
-  let reasons = [], checks = {};
+  let reasons = [], checks = {}, variants = [];
   try { reasons = JSON.parse(row.score_reasons || "[]"); } catch {}
   try { checks = JSON.parse(row.checks || "{}"); } catch {}
+  try { variants = JSON.parse(row.draft_variants_json || "[]"); } catch {}
+  const signals = parseSignals(row.research_signals || "{}", row, {
+    pagesChecked: checks.pagesChecked || [],
+    pageTypes: [], title: row.website_title || "",
+    description: row.website_description || "", headings: [],
+    offerings: [], snippets: [], socialLinks: [],
+    hasBooking: !!checks.hasBooking,
+    hasContactForm: !!checks.hasContactForm, emailFound: null,
+    copyrightYear: checks.copyrightYear || null,
+    websiteOpens: !!checks.websiteOpens,
+    phoneFriendly: checks.phoneFriendly,
+    phoneFound: "", openingHours: "",
+  });
   const mine = row.draft_id && row.draft_created_by === user.id;
   return {
     id: row.id, niche: row.niche, name: row.name, city: row.city,
@@ -2109,7 +3014,8 @@ function publicBusiness(row, user) {
     score_reasons: reasons, confidence: row.confidence,
     check_first: !!row.check_first,
     check_first_reason: row.check_first_reason,
-    checks, website_title: row.website_title,
+    checks, research_signals: signals, noticed: signals.noticed || [],
+    website_title: row.website_title,
     website_description: row.website_description,
     status: row.status, created_at: row.created_at,
     creator_name: row.creator_name || "",
@@ -2127,6 +3033,11 @@ function publicBusiness(row, user) {
       approved_at: row.draft_approved_at,
       idea_id: row.draft_idea_id || row.problem_id,
       idea_test: !!row.draft_idea_test,
+      variants: mine ? variants : [],
+      angle: mine ? (row.draft_angle || "") : "",
+      angle_label: mine ? (ANGLE_LABELS[row.draft_angle] || "") : "",
+      quality_score: mine ? (row.draft_quality_score || 0) : 0,
+      quality_notes: mine ? (row.draft_quality_notes || "") : "",
     } : null,
   };
 }
@@ -2141,6 +3052,10 @@ async function listBusinesses(db, user) {
             d.right_person AS draft_right_person,
             d.approved_at AS draft_approved_at, d.idea_id AS draft_idea_id,
             d.idea_test AS draft_idea_test,
+            d.variants_json AS draft_variants_json,
+            d.angle AS draft_angle,
+            d.quality_score AS draft_quality_score,
+            d.quality_notes AS draft_quality_notes,
             du.name AS draft_owner_name
      FROM businesses b
      LEFT JOIN users u ON u.id = b.created_by
@@ -2188,7 +3103,16 @@ async function handleResearchRun(db, env, user, request) {
 async function ownDraft(db, user, id) {
   return db.prepare(
     `SELECT d.*, b.email AS business_email, b.domain AS business_domain,
-            b.business_key AS business_key
+            b.business_key AS business_key, b.name AS business_name,
+            b.city AS business_city, b.niche AS business_niche,
+            b.label AS business_label, b.problem_id AS business_problem_id,
+            b.problem_proof AS business_problem_proof,
+            b.address AS business_address, b.phone AS business_phone,
+            b.website AS business_website,
+            b.website_title AS business_website_title,
+            b.website_description AS business_website_description,
+            b.research_signals AS business_research_signals,
+            b.checks AS business_checks, b.status AS business_status
      FROM drafts d JOIN businesses b ON b.id = d.business_id
      WHERE d.id = ? AND d.created_by = ?`
   ).bind(id, user.id).first();
@@ -2200,6 +3124,24 @@ async function handleDraftPatch(db, user, request, id) {
   const body = await readBody(request);
   if (!body) return fail(400, "Please send valid details.");
   const sets = [], values = [];
+  if (body.variant_index !== undefined) {
+    if (draft.business_status === "contacted") {
+      return fail(409, "This business has already been emailed, so the first draft cannot be changed.");
+    }
+    let variants = [];
+    try { variants = JSON.parse(draft.variants_json || "[]"); } catch {}
+    const variant = variants[Number(body.variant_index)];
+    if (!variant) return fail(400, "That draft version was not found.");
+    sets.push("subject = ?", "body = ?", "angle = ?",
+              "quality_score = ?", "quality_notes = ?");
+    values.push(cleanText(variant.subject, 200),
+                String(variant.body || "").slice(0, 5000),
+                variant.angle || "", variant.score || variant.quality_score || 0,
+                variant.why || variant.quality_notes || "");
+    if (draft.status === "approved") {
+      sets.push("status = 'draft'", "approved_at = NULL");
+    }
+  }
   if (body.subject !== undefined) {
     sets.push("subject = ?"); values.push(cleanText(body.subject, 200));
   }
@@ -2263,6 +3205,74 @@ async function handleDraftApprove(db, user, request, id) {
   return json({ ok: true,
     message: "Approved. Ready to send — choose your Gmail and tap Send when you are ready. Nothing has been sent yet.",
     ...listing });
+}
+
+
+async function handleDraftRegenerate(db, env, user, request, id) {
+  const draft = await ownDraft(db, user, id);
+  if (!draft) return fail(404, "That draft was not found on your list.");
+  if (!["draft", "approved"].includes(draft.status)) {
+    return fail(400, "Only a draft or approved draft can be regenerated.");
+  }
+  const sent = await db.prepare(
+    `SELECT id FROM sent_emails
+     WHERE business_id = ? AND kind = 'first' AND status <> 'failed' LIMIT 1`
+  ).bind(draft.business_id).first();
+  if (sent || draft.business_status === "contacted") {
+    return fail(409, "This business has already been emailed, so the first draft cannot be regenerated.");
+  }
+  const body = await readBody(request) || {};
+  const requested = String(body.angle || "auto").toLowerCase()
+    .replace(/[\s-]+/g, "_");
+  const angleMap = {
+    auto: "auto", observation: "observation",
+    observation_led: "observation", money_leak: "money_leak",
+    helpful: "helpful", helpful_question: "helpful",
+    shorter: "shorter",
+  };
+  const requestedAngle = angleMap[requested];
+  if (!requestedAngle) {
+    return fail(400, "Please choose Auto, Observation-led, Money-leak, Helpful-question, or Shorter.");
+  }
+  const settings = await getSettings(db);
+  const lessonRows = await db.prepare(
+    "SELECT lesson FROM ai_lessons WHERE active = 1 ORDER BY created_at ASC").all();
+  let checks = {};
+  try { checks = JSON.parse(draft.business_checks || "{}"); } catch {}
+  const business = {
+    name: draft.business_name, city: draft.business_city,
+    nicheLabel: draft.business_niche, label: draft.business_label,
+    problemId: draft.business_problem_id,
+    problemProof: draft.business_problem_proof,
+    businessKey: draft.business_key,
+    websiteTitle: draft.business_website_title,
+    websiteDescription: draft.business_website_description,
+    copyrightYear: checks.copyrightYear || null,
+    address: draft.business_address, phone: draft.business_phone,
+    website: draft.business_website,
+    signals: parseSignals(draft.business_research_signals || "{}", {
+      name: draft.business_name, city: draft.business_city,
+      address: draft.business_address, phone: draft.business_phone,
+      website: draft.business_website,
+    }),
+  };
+  const next = await composeDraft(env, business, user, settings,
+    lessonRows.results.map((r) => r.lesson), requestedAngle);
+  await db.prepare(
+    `UPDATE drafts
+     SET subject = ?, body = ?, variants_json = ?, angle = ?,
+         quality_score = ?, quality_notes = ?, status = 'draft',
+         approved_at = NULL, updated_at = ?
+     WHERE id = ? AND created_by = ?`
+  ).bind(next.subject, next.body, JSON.stringify(next.variants || []),
+         next.angle || requestedAngle, next.quality_score || 0,
+         next.quality_notes || "", nowIso(), id, user.id).run();
+  const listing = await listBusinesses(db, user);
+  const updated = listing.businesses
+    .find((b) => b.draft && b.draft.id === id);
+  return json({ ok: true,
+    message: "New draft versions are ready. Pick the one you like, then approve it. Nothing has been sent.",
+    draft: updated ? updated.draft : null, ...listing });
 }
 
 async function handleDraftReject(db, user, id) {
@@ -2531,32 +3541,54 @@ async function handleDraftSend(db, env, user, request, id) {
 
 function composeFollowUp(business, stage, user, settings) {
   const idea = ideaById(business.problem_id);
-  const first = String(user.name || "").trim().split(/\s+/)[0] || "there";
+  const signals = parseSignals(business.research_signals || "{}", business);
+  const b = {
+    name: business.name, city: business.city,
+    nicheLabel: business.niche || "local",
+    label: business.label, problemId: business.problem_id,
+    businessKey: business.business_key, signals,
+    websiteTitle: business.website_title || signals.title || "",
+    websiteDescription: business.website_description || signals.description || "",
+    copyrightYear: signals.copyright_year || null,
+  };
+  const knowledge = knowledgeFor(b);
+  const signal = specificSignal(b, signals);
+  const signalPhrase = signal.kind === "offering"
+    ? `your ${signal.text}`
+    : signal.kind === "street" ? `your ${signal.text} listing`
+    : `${business.name} in ${business.city}`;
+  const angleInfo = PROBLEM_ANGLES[business.problem_id] || PROBLEM_ANGLES.general;
   const variants = {
     3: [
-      `Hello ${business.name} team, just bringing my note back to the top of your inbox.`,
+      `Hello ${business.name} team — bringing this back with one useful detail, not just a chase.`,
       business.label === "True detail"
-        ? idea.detail({ name: business.name, city: business.city, copyrightYear: null })
-        : "I asked one quick question about getting customers online.",
-      idea.question,
+        ? `At ${signalPhrase}, ${angleInfo.observation}. That may affect ${knowledge.enquiry} when people decide on phones.`
+        : `I still do not know where ${knowledge.enquiry} slow down for ${signalPhrase}, so I will not guess.`,
+      fillTemplate(knowledge.ctas[0], b, signal),
     ],
     7: [
-      `Hello, I know inboxes get busy at ${business.name}, so one short follow-up from me.`,
+      `Hello ${business.name} team, a different angle from my first note.`,
       business.label === "True detail"
-        ? `The thing I noticed may mean ${idea.cost.charAt(0).toLowerCase()}${idea.cost.slice(1)}`
-        : "I still do not want to guess what you need.",
-      "Would a free one-page check help you see it clearly?",
+        ? `The possible money leak is simple: ${angleInfo.money}. The smallest fix may be to ${angleInfo.fix}.`
+        : `For ${b.nicheLabel} businesses, the leak is often one unclear step before ${knowledge.enquiry}.`,
+      "Would a free one-page check help you see if it matters?",
     ],
     14: [
-      `Hello ${business.name} team, this is my last note about this.`,
-      "If getting more customers online is not a focus right now, no problem at all.",
-      "Should I close this, or would you like the free one-page check?",
+      `Hello ${business.name} team, I will close the loop after this note.`,
+      business.label === "True detail"
+        ? `I only wrote because ${angleInfo.observation}, and that may matter for ${knowledge.enquiry}.`
+        : `I only wrote to ask where ${knowledge.enquiry} feel hardest for ${signalPhrase}.`,
+      "Should I close this, or send the free one-page check?",
     ],
   };
+  const original = cleanText(business.original_subject, 160);
+  const subject = original
+    ? (/^re:/i.test(original) ? original : "Re: " + original)
+    : "Re: " + (subjectVariants(b, signals, knowledge)[0] || business.name);
   return {
-    subject: `Re: A quick question for ${business.name}`,
+    subject,
     body: variants[stage].join("\n\n") + "\n\n" + signOff(user, settings),
-    first,
+    angle: stage === 3 ? "observation" : stage === 7 ? "money_leak" : "helpful",
   };
 }
 
@@ -2565,10 +3597,13 @@ async function prepareFollowUps(db) {
   const settings = await getSettings(db);
   if (settings && settings.paused) return { prepared: 0, paused: true };
   const { results } = await db.prepare(
-    `SELECT f.*, b.name, b.city, b.label, b.problem_id, b.business_key,
-            b.email, b.domain, u.name AS owner_name
+    `SELECT f.*, b.name, b.city, b.niche, b.label, b.problem_id,
+            b.business_key, b.email, b.domain, b.research_signals,
+            b.website_title, b.website_description,
+            s.subject AS original_subject, u.name AS owner_name
      FROM follow_ups f
      JOIN businesses b ON b.id = f.business_id
+     JOIN sent_emails s ON s.id = f.sent_email_id
      JOIN users u ON u.id = f.owner_id
      WHERE f.status IN ('scheduled','snoozed') AND f.due_at <= ?
      ORDER BY f.due_at ASC LIMIT 100`
@@ -2769,24 +3804,15 @@ async function classifyReply(env, text) {
   const rule = classifyReplyRules(text);
   if (!env.AI || typeof env.AI.run !== "function") return rule;
   try {
-    const model = String(env.AI_MODEL || "@cf/google/gemma-4-26b-a4b-it");
-    const result = await Promise.race([
-      env.AI.run(model, {
-        messages: [
-          { role: "system", content:
-            "Classify this business email reply into exactly one label: " +
-            REPLY_INTENTS.join(", ") +
-            ". Answer with only the label. Stop/clear-no is 'stop'. " +
-            "Angry, legal or sad news is 'angry_legal_sad'." },
-          { role: "user", content: String(text || "").slice(0, 2000) },
-        ],
-        max_tokens: 20,
-      }),
-      new Promise((_, reject) => setTimeout(() => reject(new Error("ai_timeout")), 8000)),
-    ]);
-    const label = String((result && (result.response ||
-      (result.choices && result.choices[0] && result.choices[0].message &&
-       result.choices[0].message.content))) || "").trim().toLowerCase();
+    const { text: labelText } = await runWorkersAi(env, [
+      { role: "system", content:
+        "Classify this business email reply into exactly one label: " +
+        REPLY_INTENTS.join(", ") +
+        ". Answer with only the label. Stop/clear-no is 'stop'. " +
+        "Angry, legal or sad news is 'angry_legal_sad'." },
+      { role: "user", content: String(text || "").slice(0, 2000) },
+    ], 20, 8000);
+    const label = labelText.trim().toLowerCase();
     // Safety labels from rules always win over the AI.
     if (["stop", "angry_legal_sad", "auto_reply"].includes(rule)) return rule;
     return REPLY_INTENTS.includes(label) ? label : rule;
@@ -2809,6 +3835,15 @@ function snoozeDateFor(text) {
 // Spec answers. Returns {body, needsPerson, noReply}.
 function draftReplyAnswer(intent, business, user, settings, replyText) {
   const idea = ideaById(business.problem_id);
+  const signals = parseSignals(business.research_signals || "{}", business);
+  const knowledge = knowledgeFor({
+    name: business.name, city: business.city || "",
+    nicheLabel: business.niche || "local", signals,
+  });
+  const signal = specificSignal({
+    name: business.name, city: business.city || "",
+    nicheLabel: business.niche || "local", signals,
+  }, signals);
   const hello = `Hello ${business.name} team, thank you for replying.`;
   const sign = "\n\n" + signOff(user, settings);
   switch (intent) {
@@ -2844,8 +3879,8 @@ function draftReplyAnswer(intent, business, user, settings, replyText) {
       return { body: hello + "\n\n" +
         (business.label === "True detail"
           ? `The one idea is this: ${idea.title.toLowerCase()}. ` +
-            `That may mean ${idea.cost.charAt(0).toLowerCase()}${idea.cost.slice(1)}`
-          : "The idea is to help more customers find and contact you online.") +
+            `For ${signal.kind === "offering" ? "your " + signal.text : business.name}, that may mean ${idea.cost.charAt(0).toLowerCase()}${idea.cost.slice(1)}`
+          : `The idea is to find where ${knowledge.enquiry} slow down, then fix that one step first.`) +
         "\n\nI can send a free one-page check, a short sample, or we can have a 10-minute call. " +
         "Which would you like first?" + sign };
     case "not_now":
@@ -2856,7 +3891,7 @@ function draftReplyAnswer(intent, business, user, settings, replyText) {
         "Please, how can I reach the right person?" + sign };
     case "already_has_someone":
       return { body: hello + "\n\nThat is fine, and I respect that. " +
-        "If anything is not working well with the current help, what is it?" + sign };
+        `If ${knowledge.enquiry} ever feel slower than they should, what is the part that frustrates you most?` + sign };
     case "wants_call":
       return { body: hello + "\n\nHappy to talk. I can call between 3pm and 8pm Lagos time, " +
         "Monday to Friday. Please tell me your time zone and a time that suits you in that window, " +
@@ -2869,6 +3904,7 @@ function draftReplyAnswer(intent, business, user, settings, replyText) {
       return { body: hello + "\n\nThank you for your question. " +
         "The short answer is that we help with one clear thing first, " +
         "and we agree everything before any work starts. " +
+        `For ${business.name}, I would start by checking the path to ${knowledge.enquiry}. ` +
         "The free one-page check shows exactly what we found, with no bill.\n\n" +
         "What would you like to change first?" + sign };
   }
@@ -2916,6 +3952,7 @@ async function checkRepliesForGmail(db, env, gmail) {
   const { results: sentRows } = await db.prepare(
     `SELECT s.*, b.name AS business_name, b.label, b.problem_id,
             b.business_key, b.domain, b.email AS business_email,
+            b.city, b.niche, b.research_signals,
             u.name AS sender_name
      FROM sent_emails s
      JOIN businesses b ON b.id = s.business_id
@@ -2970,7 +4007,8 @@ async function checkRepliesForGmail(db, env, gmail) {
       const business = { id: sent.business_id, name: sent.business_name,
         label: sent.label, problem_id: sent.problem_id,
         business_key: sent.business_key, domain: sent.domain,
-        email: sent.business_email };
+        email: sent.business_email, city: sent.city, niche: sent.niche,
+        research_signals: sent.research_signals };
       const answer = draftReplyAnswer(intent, business,
         { name: sent.sender_name }, settings, bodyText);
       const status = answer.noReply ? "no_reply_needed"
@@ -3401,6 +4439,8 @@ async function handleFreeCheck(db, user, request) {
   return json({ ok: true, name, url, checked_at: checkedAt,
     website_opens: checks.websiteOpens, title: checks.title,
     description: checks.description, findings,
+    research_signals: checks.signals,
+    noticed: checks.signals ? checks.signals.noticed : [],
     fix_first: first.service, report_text: reportText });
 }
 
@@ -3424,12 +4464,41 @@ async function handleTestAi(db, env, user, request) {
     websiteTitle: cleanText(body.website_title, 160),
     websiteDescription: cleanText(body.facts, 300),
     copyrightYear: null,
+    address: cleanText(body.address, 200),
+    phone: cleanText(body.phone, 60),
+    openingHours: cleanText(body.opening_hours, 120),
+    signals: {
+      offerings: uniqueClean(String(body.offerings || "")
+        .split(/[,;]/), 8, 80),
+      headings: uniqueClean([cleanText(body.heading, 100)], 4, 100),
+      location: { street: cleanText(body.street, 120),
+                  city: cleanText(body.city, 120) || "Lagos",
+                  address: cleanText(body.address, 200) },
+      opening_hours: cleanText(body.opening_hours, 120),
+      phone_present: !!cleanText(body.phone, 60),
+      social_present: [], social_not_found: [],
+      booking_present: false, contact_form_present: false,
+      public_email_present: false, copyright_year: null,
+      website_opens: true, phone_friendly: null,
+      title: cleanText(body.website_title, 160),
+      description: cleanText(body.facts, 300),
+      pages_checked: [], page_types: [], snippets: [],
+    },
   };
+  b.signals.noticed = noticedFromSignals(b.signals, b);
+  const requestedAngle = ["auto", "observation", "money_leak",
+    "helpful", "shorter"].includes(String(body.angle || "auto"))
+    ? String(body.angle || "auto") : "auto";
   const draft = await composeDraft(env, b, user, settings,
-    lessonRows.results.map((r) => r.lesson));
+    lessonRows.results.map((r) => r.lesson), requestedAngle);
   return json({ ok: true, test: true,
     message: "Test only — nothing was saved and nothing was sent.",
     subject: draft.subject, body: draft.body,
+    variants: draft.variants || [], angle: draft.angle || "",
+    angle_label: ANGLE_LABELS[draft.angle] || "",
+    quality_score: draft.quality_score || 0,
+    quality_notes: draft.quality_notes || "",
+    noticed: b.signals.noticed,
     label: b.label, problem_title: ideaById(problemId).title });
 }
 
@@ -3518,7 +4587,7 @@ async function handleApi(request, env, url) {
      "/api/test-ai", "/api/feedback", "/api/lessons",
      "/api/me/password", "/api/me/sessions", "/api/me/logout-everywhere"]
       .includes(path) ||
-    /^\/api\/drafts\/[^/]+(\/(approve|reject|send))?$/.test(path) ||
+    /^\/api\/drafts\/[^/]+(\/(approve|reject|send|regenerate))?$/.test(path) ||
     /^\/api\/follow-ups\/[^/]+\/(approve|reject|send)$/.test(path) ||
     /^\/api\/follow-ups\/[^/]+$/.test(path) ||
     /^\/api\/replies\/[^/]+\/(approve|reject|send)$/.test(path) ||
@@ -3566,7 +4635,7 @@ async function handleApi(request, env, url) {
     "/api/replies/check", "/api/free-check", "/api/test-ai",
     "/api/feedback", "/api/lessons"];
   if (approvedPaths.includes(path) ||
-      /^\/api\/(drafts|follow-ups|replies|ideas|feedback|lessons)\/[^/]+(\/(approve|reject|send|done|undo|restore))?$/.test(path)) {
+      /^\/api\/(drafts|follow-ups|replies|ideas|feedback|lessons)\/[^/]+(\/(approve|reject|send|regenerate|done|undo|restore))?$/.test(path)) {
     if (!isApproved(user)) return fail(403, "The owner must approve you first.");
     if (path === "/api/dashboard" && method === "GET") {
       return json(await dashboardPayload(db, user));
@@ -3679,7 +4748,7 @@ async function handleApi(request, env, url) {
     if (path === "/api/research/run" && method === "POST") {
       return handleResearchRun(db, env, user, request);
     }
-    const draftAction = path.match(/^\/api\/drafts\/([^/]+)(?:\/(approve|reject|send))?$/);
+    const draftAction = path.match(/^\/api\/drafts\/([^/]+)(?:\/(approve|reject|send|regenerate))?$/);
     if (draftAction) {
       const id = decodeURIComponent(draftAction[1]);
       if (!draftAction[2] && method === "PATCH") {
@@ -3693,6 +4762,9 @@ async function handleApi(request, env, url) {
       }
       if (draftAction[2] === "send" && method === "POST") {
         return handleDraftSend(db, env, user, request, id);
+      }
+      if (draftAction[2] === "regenerate" && method === "POST") {
+        return handleDraftRegenerate(db, env, user, request, id);
       }
     }
     return fail(405, "That action is not allowed.");

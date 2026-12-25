@@ -43,7 +43,7 @@
     ideasData: null,   // niches + ideas library from /api/ideas
     dashboard: null, reports: null, followUps: [], replies: [],
     feedback: [], lessons: [], sessions: [],
-    freeCheck: null, testAi: null, busyAction: null,
+    freeCheck: null, testAi: null, busyAction: null, busyDraft: null,
     busyResearch: false,
     researchForm: { niche: "Restaurants", own_niche: "", city: "",
                     country: "", count: 10, need: "any" },
@@ -681,6 +681,60 @@
       '<select id="' + id + '">' + options + "</select>";
   }
 
+
+  var ANGLE_LABELS = {
+    observation: "Observation-led", money_leak: "Money-leak",
+    helpful: "Helpful-question", shorter: "Shorter", auto: "Auto"
+  };
+
+  function noticedHtml(b) {
+    var noticed = b.noticed || (b.research_signals && b.research_signals.noticed) || [];
+    if (!noticed.length) return "";
+    return "<h3>What Resultora noticed</h3><ul>" + noticed.map(function (item) {
+      return "<li>" + esc(item) + "</li>";
+    }).join("") + "</ul>" +
+      '<p class="muted small">Only proven signals are used. “Not found” means not found on the pages checked.</p>';
+  }
+
+  function variantPickerHtml(draft) {
+    var variants = draft.variants || [];
+    if (!variants.length) return "";
+    return "<h3>Draft versions</h3>" +
+      '<p class="muted small">Resultora scored each version for specific personalisation, curiosity, clarity, an easy reply step, credibility, and spam-trigger wording.</p>' +
+      variants.map(function (v, i) {
+        var selected = v.subject === draft.subject && v.body === draft.body;
+        return '<section class="card" style="margin:10px 0">' +
+          "<p>" + (selected ? '<span class="badge green">Chosen</span> ' : "") +
+          '<span class="badge">' + esc(v.angle_label || ANGLE_LABELS[v.angle] || v.angle) + "</span> " +
+          '<span class="badge">quality ' + (v.score || v.quality_score || 0) + "/100</span></p>" +
+          "<p><strong>Subject:</strong> " + esc(v.subject) + "</p>" +
+          '<p class="muted small"><strong>Why it may get a reply:</strong> ' +
+          esc(v.why || v.quality_notes || "") + "</p>" +
+          '<div class="notice" role="status">' +
+          esc(v.body).replace(/\n/g, "<br>") + "</div>" +
+          (selected ? "" :
+            '<div class="btn-row"><button class="btn small-btn secondary" data-action="draft-variant" data-id="' +
+            draft.id + '" data-index="' + i + '">Use this version</button></div>') +
+          "</section>";
+      }).join("");
+  }
+
+  function regenerateHtml(draft) {
+    var busy = state.busyDraft === draft.id;
+    return '<label for="regen-angle-' + draft.id + '">Regenerate angle</label>' +
+      '<select id="regen-angle-' + draft.id + '">' +
+      '<option value="auto">Auto — 3 angles</option>' +
+      '<option value="observation">Observation-led</option>' +
+      '<option value="money_leak">Money-leak</option>' +
+      '<option value="helpful">Helpful-question</option>' +
+      '<option value="shorter">Shorter</option></select>' +
+      '<div class="btn-row" style="margin-top:10px">' +
+      '<button class="btn small-btn secondary" data-action="draft-regenerate" data-id="' +
+      draft.id + '"' + (busy ? " disabled" : "") + ">" +
+      (busy ? "Writing stronger versions…" : "Regenerate draft") + "</button></div>" +
+      '<p class="muted small">Regenerating makes fresh scored versions from the proven signals. If this draft was approved, it returns to draft for approval again.</p>';
+  }
+
   function businessCard(b) {
     var labelBadge = b.label === "True detail"
       ? '<span class="badge green">True detail</span>'
@@ -697,7 +751,17 @@
           : '<span class="badge">Draft — needs your approval</span>';
       draftHtml =
         '<hr style="border-color:var(--border)">' +
-        "<h3>Your draft message</h3><p>" + statusBadge + "</p>" +
+        "<h3>Your draft message</h3><p>" + statusBadge +
+        (draft.quality_score
+          ? ' <span class="badge">quality ' + draft.quality_score + "/100</span>" +
+            ' <span class="badge">' + esc(draft.angle_label || ANGLE_LABELS[draft.angle] || draft.angle) + "</span>"
+          : "") + "</p>" +
+        (draft.quality_notes
+          ? '<p class="muted small"><strong>Why this may get a reply:</strong> ' +
+            esc(draft.quality_notes) + "</p>" : "") +
+        variantPickerHtml(draft) +
+        (draft.status !== "rejected" && b.status !== "contacted"
+          ? regenerateHtml(draft) : "") +
         '<label for="subject-' + draft.id + '">Subject</label>' +
         '<input id="subject-' + draft.id + '" value="' + esc(draft.subject) + '">' +
         '<label for="body-' + draft.id + '">Message (you can edit it)</label>' +
@@ -751,6 +815,7 @@
           (b.email_proof_snippet ? '<br>“' + esc(b.email_proof_snippet) + '”' : "") +
           "</span></p>"
         : '<p class="muted">No public email found yet. We never guess an email.</p>') +
+      noticedHtml(b) +
       "<h3>" + esc(b.problem_title) + "</h3>" +
       "<p>" + esc(b.problem_proof) + "</p>" +
       (b.proof_page
@@ -1040,6 +1105,10 @@
         ? '<section class="card" id="freecheck-report"><h2>Free check for ' + esc(fc.name) + "</h2>" +
           '<p class="muted">' + esc(fc.url) + " · checked " + esc(gmailDate(fc.checked_at)) +
           " · website " + (fc.website_opens ? "opens" : "does not open") + "</p>" +
+          (fc.noticed && fc.noticed.length
+            ? "<h3>What Resultora noticed</h3><ul>" + fc.noticed.map(function (item) {
+                return "<li>" + esc(item) + "</li>";
+              }).join("") + "</ul>" : "") +
           fc.findings.map(function (f) {
             return "<h3>" + esc(f.title) + "</h3><p>" + esc(f.proof) + "</p>" +
               '<p class="muted">What it may cost: ' + esc(f.cost) + "</p>";
@@ -1075,15 +1144,47 @@
       '<input id="ta-detail" name="detail" placeholder="What exactly was proven?">' +
       '<label for="ta-facts">What the business does (optional)</label>' +
       '<input id="ta-facts" name="facts" placeholder="e.g. serves fresh Nigerian food">' +
+      '<label for="ta-offerings">Specific offerings found (optional, comma separated)</label>' +
+      '<input id="ta-offerings" name="offerings" placeholder="e.g. jollof rice, grilled tilapia, family platters">' +
+      '<label for="ta-street">Street found (optional)</label>' +
+      '<input id="ta-street" name="street" placeholder="e.g. 214 Camden High Street">' +
+      '<label for="ta-angle">Draft angle</label>' +
+      '<select id="ta-angle" name="angle">' +
+      '<option value="auto">Auto — 3 angles</option>' +
+      '<option value="observation">Observation-led</option>' +
+      '<option value="money_leak">Money-leak</option>' +
+      '<option value="helpful">Helpful-question</option>' +
+      '<option value="shorter">Shorter</option></select>' +
       '<button class="btn" type="submit">Write test draft</button></form></section>' +
       (result
         ? '<section class="card"><h2>Test draft</h2>' +
           '<p><span class="badge amber">Test — not saved, not sent</span> ' +
           '<span class="badge">' + esc(result.label) + '</span> ' +
           '<span class="badge">' + esc(result.problem_title) + "</span></p>" +
+          (result.noticed && result.noticed.length
+            ? "<h3>What Resultora noticed</h3><ul>" + result.noticed.map(function (item) {
+                return "<li>" + esc(item) + "</li>";
+              }).join("") + "</ul>" : "") +
+          '<p><span class="badge">quality ' + (result.quality_score || 0) + "/100</span> " +
+          '<span class="badge">' + esc(result.angle_label || result.angle || "") + "</span></p>" +
+          (result.quality_notes
+            ? '<p class="muted small"><strong>Why this may get a reply:</strong> ' +
+              esc(result.quality_notes) + "</p>" : "") +
           "<p><strong>Subject:</strong> " + esc(result.subject) + "</p>" +
           '<div class="notice" role="status">' +
-          esc(result.body).replace(/\n/g, "<br>") + "</div></section>"
+          esc(result.body).replace(/\n/g, "<br>") + "</div>" +
+          ((result.variants || []).length
+            ? "<h3>All versions</h3>" + result.variants.map(function (v) {
+                return '<section class="card" style="margin:10px 0"><p>' +
+                  '<span class="badge">' + esc(v.angle_label || ANGLE_LABELS[v.angle] || v.angle) + "</span> " +
+                  '<span class="badge">quality ' + (v.score || v.quality_score || 0) + "/100</span></p>" +
+                  "<p><strong>Subject:</strong> " + esc(v.subject) + "</p>" +
+                  '<p class="muted small"><strong>Why it may get a reply:</strong> ' +
+                  esc(v.why || v.quality_notes || "") + "</p>" +
+                  '<div class="notice" role="status">' +
+                  esc(v.body).replace(/\n/g, "<br>") + "</div></section>";
+              }).join("") : "") +
+          "</section>"
         : "");
   }
 
@@ -1291,6 +1392,9 @@
         problem_id: form.problem_id.value,
         detail: form.detail.value.trim(),
         facts: form.facts.value.trim(),
+        offerings: form.offerings ? form.offerings.value.trim() : "",
+        street: form.street ? form.street.value.trim() : "",
+        angle: form.angle ? form.angle.value : "auto",
       } }).then(function (data) {
         state.testAi = data;
         setMessage("good", data.message);
@@ -1431,6 +1535,38 @@
             render();
           });
       }
+    } else if (action === "draft-variant") {
+      var variantDraftId = el.getAttribute("data-id");
+      api("/api/drafts/" + encodeURIComponent(variantDraftId), {
+        method: "PATCH",
+        body: { variant_index: parseInt(el.getAttribute("data-index"), 10) },
+      }).then(function (data) {
+        state.businesses = data.businesses || state.businesses;
+        state.runs = data.runs || state.runs;
+        setMessage("good", "Draft version chosen. Review it, tick the three checks, then approve.");
+        render();
+      }).catch(function (error) {
+        setMessage("error", friendlyError(error));
+        render();
+      });
+    } else if (action === "draft-regenerate") {
+      var regenId = el.getAttribute("data-id");
+      var angleNode = document.getElementById("regen-angle-" + regenId);
+      state.busyDraft = regenId; setMessage(null); render();
+      api("/api/drafts/" + encodeURIComponent(regenId) + "/regenerate", {
+        method: "POST",
+        body: { angle: angleNode ? angleNode.value : "auto" },
+      }).then(function (data) {
+        state.busyDraft = null;
+        state.businesses = data.businesses || state.businesses;
+        state.runs = data.runs || state.runs;
+        setMessage("good", data.message || "New draft versions are ready.");
+        render();
+      }).catch(function (error) {
+        state.busyDraft = null;
+        setMessage("error", friendlyError(error));
+        render();
+      });
     } else if (action === "draft-save" || action === "draft-approve" ||
                action === "draft-reject") {
       var draftId = el.getAttribute("data-id");
