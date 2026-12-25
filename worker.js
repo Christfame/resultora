@@ -435,6 +435,44 @@ const SCHEMA_STATEMENTS = [
      created_at TEXT NOT NULL,
      updated_at TEXT NOT NULL
    )`,
+  `CREATE TABLE IF NOT EXISTS overture_cache (
+     id TEXT PRIMARY KEY,
+     overture_id TEXT NOT NULL DEFAULT '',
+     niche TEXT NOT NULL DEFAULT '',
+     categories TEXT NOT NULL DEFAULT '[]',
+     name TEXT NOT NULL,
+     website TEXT NOT NULL DEFAULT '',
+     email TEXT NOT NULL DEFAULT '',
+     phone TEXT NOT NULL DEFAULT '',
+     address TEXT NOT NULL DEFAULT '',
+     city TEXT NOT NULL DEFAULT '',
+     country TEXT NOT NULL DEFAULT '',
+     postcode TEXT NOT NULL DEFAULT '',
+     brand TEXT NOT NULL DEFAULT '',
+     confidence REAL,
+     raw TEXT NOT NULL DEFAULT '{}',
+     imported_by TEXT REFERENCES users (id) ON DELETE SET NULL,
+     created_at TEXT NOT NULL,
+     updated_at TEXT NOT NULL
+   )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS overture_cache_id_idx
+     ON overture_cache (overture_id) WHERE overture_id <> ''`,
+  `CREATE INDEX IF NOT EXISTS overture_cache_city_niche_idx
+     ON overture_cache (lower(city), lower(niche))`,
+  `CREATE TABLE IF NOT EXISTS research_queue (
+     id TEXT PRIMARY KEY,
+     niche TEXT NOT NULL,
+     own_niche TEXT NOT NULL DEFAULT '',
+     city TEXT NOT NULL,
+     country TEXT NOT NULL DEFAULT '',
+     source TEXT NOT NULL DEFAULT 'Overture Maps',
+     requested_by TEXT REFERENCES users (id) ON DELETE SET NULL,
+     status TEXT NOT NULL DEFAULT 'queued'
+       CHECK (status IN ('queued','ready','done','failed')),
+     note TEXT NOT NULL DEFAULT '',
+     created_at TEXT NOT NULL,
+     updated_at TEXT NOT NULL
+   )`,
   `CREATE TABLE IF NOT EXISTS auth_attempts (
      key_hash TEXT PRIMARY KEY,
      count INTEGER NOT NULL DEFAULT 0,
@@ -468,6 +506,11 @@ const MIGRATION_STATEMENTS = [
   "ALTER TABLE drafts ADD COLUMN angle TEXT NOT NULL DEFAULT ''",
   "ALTER TABLE drafts ADD COLUMN quality_score INTEGER NOT NULL DEFAULT 0",
   "ALTER TABLE drafts ADD COLUMN quality_notes TEXT NOT NULL DEFAULT ''",
+  // Multi-source research: Overture cache/queue + per-source labels.
+  "ALTER TABLE businesses ADD COLUMN sources TEXT NOT NULL DEFAULT ''",
+  "ALTER TABLE research_runs ADD COLUMN sources TEXT NOT NULL DEFAULT ''",
+  "ALTER TABLE research_runs ADD COLUMN source_counts TEXT NOT NULL DEFAULT '{}'",
+  "ALTER TABLE research_runs ADD COLUMN source_notes TEXT NOT NULL DEFAULT '[]'",
 ];
 
 // Create tables on first API use so deploy is one step.
@@ -1192,6 +1235,68 @@ const RESEARCH_COUNTS = [5, 10, 20, 50, 100, 500, 1000];
 const RESEARCH_NEEDS = ["any", "no_website", "not_phone_friendly",
   "outdated", "no_social"];
 const SOURCE_NAME = "OpenStreetMap";
+const RESEARCH_SOURCES = {
+  overture: "Overture Maps",
+  openstreetmap: "OpenStreetMap",
+  registers: "Official registers",
+};
+const RESEARCH_SOURCE_IDS = Object.keys(RESEARCH_SOURCES);
+// Best-effort map from Resultora niches to Overture place
+// categories (categories.primary / alternate values). Overture
+// taxonomy names vary by release, so matching is substring-based.
+const OVERTURE_CATEGORIES = {
+  "Restaurants": ["restaurant"], "Cafés": ["cafe", "coffee_shop"],
+  "Bakeries": ["bakery"], "Caterers": ["caterer", "catering"],
+  "Hotels": ["hotel"], "Short-term rentals": ["guest_house", "bed_and_breakfast", "vacation_rental"],
+  "Real estate": ["real_estate"], "Property managers": ["property_management", "real_estate"],
+  "Builders": ["construction", "contractor", "builder"],
+  "Roofers": ["roofing"], "Plumbers": ["plumbing", "plumber"],
+  "Electricians": ["electrician", "electrical"],
+  "Cleaners": ["cleaning", "laundry", "dry_cleaning"],
+  "Landscapers": ["landscaping", "gardener", "garden"],
+  "Interior designers": ["interior_design"],
+  "Doctors": ["doctor", "physician", "medical"],
+  "Dentists": ["dentist", "dental"],
+  "Private clinics": ["clinic", "medical"],
+  "Hospitals": ["hospital"],
+  "Physiotherapists": ["physical_therapy", "physiotherap"],
+  "Vets": ["veterinary", "veterinarian"],
+  "Pharmacies": ["pharmacy", "drugstore"],
+  "Home care agencies": ["home_care", "home_health"],
+  "Salons": ["beauty_salon", "hair_salon", "salon"],
+  "Barbers": ["barber"],
+  "Spas": ["spa", "massage"],
+  "Gyms": ["gym", "fitness"],
+  "Lawyers": ["lawyer", "attorney", "law_firm", "legal"],
+  "Accountants": ["accountant", "accounting", "tax"],
+  "Insurance agents": ["insurance"],
+  "Consultants": ["consulting", "consultant"],
+  "Recruiters": ["employment", "recruiting", "staffing"],
+  "Schools": ["school"],
+  "Daycares": ["daycare", "childcare", "kindergarten", "preschool"],
+  "Tutors": ["tutoring", "tutor"],
+  "Training centres": ["training", "education"],
+  "Authors": ["writer", "author", "publisher"],
+  "Photographers": ["photographer", "photography"],
+  "Musicians": ["musician", "music"],
+  "Event planners": ["event_planning", "event"],
+  "Boutiques": ["boutique", "clothing"],
+  "Jewellers": ["jewelry", "jewellery"],
+  "Furniture shops": ["furniture"],
+  "Online stores": ["e_commerce", "ecommerce", "online_store"],
+  "Car dealers": ["car_dealer", "auto_dealer", "automotive"],
+  "Mechanics": ["auto_repair", "mechanic", "car_repair"],
+  "Churches": ["church", "place_of_worship"],
+  "Charities": ["charity", "nonprofit", "non_profit"],
+  "Fire protection companies": ["fire_protection"],
+  "Commercial HVAC companies": ["hvac", "heating", "air_conditioning"],
+  "Commercial plumbing companies": ["plumbing", "plumber"],
+  "Commercial refrigeration companies": ["refrigeration"],
+  "Backflow testing companies": ["backflow"],
+};
+const overtureCategoriesFor = (nicheLabel, ownNiche) =>
+  ownNiche ? [normKey(ownNiche).replace(/ /g, "_")]
+           : (OVERTURE_CATEGORIES[nicheLabel] || []);
 const SOURCE_UA = "Resultora/1.0 (team outreach research; contact: the team owner)";
 
 // All 53 niches, grouped, each mapped to OpenStreetMap tags.
@@ -1394,6 +1499,7 @@ async function fetchWithTimeout(url, options = {}, ms = 8000) {
 // cap the body, only accept html/text.
 async function fetchPublicPage(urlText) {
   let current = urlText;
+  const startedAt = Date.now();
   for (let hop = 0; hop <= 3; hop++) {
     if (!isPublicHttpUrl(current)) return { ok: false, blocked: true, url: current };
     let res;
@@ -1416,6 +1522,11 @@ async function fetchPublicPage(urlText) {
     if (type && !type.includes("html") && !type.includes("text")) {
       return { ok: false, url: current, status: res.status };
     }
+    const responseHeaders = {
+      server: res.headers.get("Server") || "",
+      poweredBy: res.headers.get("X-Powered-By") || "",
+      generator: res.headers.get("X-Generator") || "",
+    };
     let html = "";
     try {
       const reader = res.body && res.body.getReader ? res.body.getReader() : null;
@@ -1436,7 +1547,10 @@ async function fetchPublicPage(urlText) {
     } catch {
       return { ok: false, url: current };
     }
-    return { ok: true, url: current, html };
+    return { ok: true, url: current, html,
+             bytes: new TextEncoder().encode(html).length,
+             responseMs: Date.now() - startedAt,
+             headers: responseHeaders };
   }
   return { ok: false, url: current };
 }
@@ -1575,7 +1689,9 @@ async function fetchBusinessesFromSource({ niche, ownNiche, city, country, limit
       t["addr:city"] || city, t["addr:postcode"],
     ].filter(Boolean).join(", ");
     return {
+      source: "OpenStreetMap", sources: ["OpenStreetMap"],
       sourceId: `${el.type}/${el.id}`,
+      postcode: cleanText(t["addr:postcode"] || "", 30),
       name: cleanText(t.name || t["name:en"] || "", 160),
       website: website && !/^https?:\/\//i.test(website) ? "https://" + website : website,
       email: validEmail(email) ? email : "",
@@ -1722,6 +1838,11 @@ function buildResearchSignals(candidate, checks) {
     website_opens: !!checks.websiteOpens,
     phone_friendly: checks.phoneFriendly,
     snippets: checks.snippets || [],
+    sources: candidate.sources || (candidate.source ? [candidate.source] : []),
+    categories: candidate.categories || [],
+    register: candidate.register || null,
+    tech: checks.tech || null,
+    email_mx: checks.emailMx || candidate.emailMx || null,
   };
   signals.noticed = noticedFromSignals(signals, candidate);
   return signals;
@@ -1766,10 +1887,44 @@ function noticedFromSignals(signals, candidate = {}) {
   } else {
     out.push("No website was listed in the open data checked.");
   }
+  if (s.register && s.register.rating) {
+    out.push("Food hygiene rating " + s.register.rating + "/5" +
+      (s.register.rating_date ? " (rated " + s.register.rating_date + ")" : "") +
+      (s.register.local_authority
+        ? ", " + s.register.local_authority + " council" : "") +
+      " — Food Standards Agency register.");
+  }
+  if (s.tech) {
+    if (s.tech.platform_hints && s.tech.platform_hints.length) {
+      out.push("Website platform hint: " + s.tech.platform_hints.join(", ") + ".");
+    }
+    out.push(s.tech.https
+      ? "Website uses HTTPS."
+      : "Website checked without HTTPS.");
+    if (s.tech.page_weight_kb) {
+      out.push("Homepage weight measured: about " + s.tech.page_weight_kb + " KB" +
+        (s.tech.response_ms ? ", answered in " + s.tech.response_ms + " ms" : "") + ".");
+    }
+    if (s.tech.analytics && s.tech.analytics.length) {
+      out.push("Analytics found: " + s.tech.analytics.join(", ") + ".");
+    }
+    out.push(s.tech.schema_local_business
+      ? "Local-business schema markup found."
+      : "Local-business schema markup not found on pages checked.");
+  }
+  if (s.email_mx && s.email_mx.checked) {
+    out.push(s.email_mx.has_mx
+      ? "Email domain accepts mail (MX record found for " + s.email_mx.domain + ")."
+      : "No MX record found for email domain " + s.email_mx.domain +
+        " — mail to it may bounce.");
+  }
+  if (s.sources && s.sources.length) {
+    out.push("Found in: " + s.sources.join(" + ") + ".");
+  }
   if (s.pages_checked && s.pages_checked.length) {
     out.push("Pages checked: " + s.pages_checked.length + ".");
   }
-  return uniqueClean(out, 9, 220);
+  return uniqueClean(out, 18, 220);
 }
 
 function parseSignals(value, candidate = {}, checks = null) {
@@ -1787,6 +1942,66 @@ function parseSignals(value, candidate = {}, checks = null) {
   return signals;
 }
 
+// Website tech signals from fetched HTML/headers only. Platform
+// hints are labelled as hints; page weight/time are what this
+// check actually measured, not a lab speed score.
+function techSignalsFromPage(home, allHtml) {
+  const html = String(allHtml || (home && home.html) || "");
+  const lower = html.toLowerCase();
+  const headers = (home && home.headers) || {};
+  const headerText = [headers.server, headers.poweredBy, headers.generator]
+    .join(" ").toLowerCase();
+  const platforms = [
+    ["WordPress", /wp-content|wp-includes|wordpress/.test(lower) ||
+      headerText.includes("wordpress")],
+    ["Wix", /wix\.com|wixstatic|_wix/.test(lower)],
+    ["Shopify", /cdn\.shopify|shopify/.test(lower) ||
+      headerText.includes("shopify")],
+    ["Squarespace", /squarespace/.test(lower)],
+    ["Webflow", /webflow/.test(lower)],
+  ].filter(([, hit]) => hit).map(([name]) => name);
+  const analytics = [
+    ["Google Analytics", /googletagmanager|google-analytics|gtag\(/.test(lower)],
+    ["Meta Pixel", /connect\.facebook\.net|fbq\(/.test(lower)],
+    ["Hotjar", /hotjar/.test(lower)],
+  ].filter(([, hit]) => hit).map(([name]) => name);
+  return {
+    https: !!(home && /^https:/i.test(home.url || "")),
+    final_url: (home && home.url) || "",
+    page_weight_kb: home && home.bytes
+      ? Math.round(home.bytes / 1024) : null,
+    response_ms: home && Number.isFinite(home.responseMs)
+      ? home.responseMs : null,
+    platform_hints: platforms,
+    analytics,
+    schema_local_business:
+      /"@type"\s*:\s*"(LocalBusiness|Restaurant|Store|Organization)"/i.test(html) ||
+      /schema\.org\/(LocalBusiness|Restaurant)/i.test(html),
+  };
+}
+
+// Email domain MX check via Cloudflare DNS-over-HTTPS. Proves the
+// domain accepts mail routing only — never that a mailbox exists.
+async function emailMxSignal(email) {
+  const domain = String(email || "").split("@")[1] || "";
+  if (!domain) return null;
+  try {
+    const res = await fetchWithTimeout(
+      "https://cloudflare-dns.com/dns-query?name=" +
+        encodeURIComponent(domain) + "&type=MX",
+      { headers: { Accept: "application/dns-json" } }, 5000);
+    if (!res.ok) return { domain, checked: false, has_mx: null };
+    const data = await res.json().catch(() => null);
+    const answers = data && Array.isArray(data.Answer) ? data.Answer : [];
+    const mx = answers.filter((a) => a.type === 15)
+      .map((a) => cleanText(a.data, 120)).filter(Boolean);
+    return { domain, checked: true, has_mx: mx.length > 0,
+             mx: mx.slice(0, 3) };
+  } catch {
+    return { domain, checked: false, has_mx: null };
+  }
+}
+
 async function researchWebsite(candidate) {
   const checks = {
     hasWebsite: !!candidate.website, websiteOpens: false,
@@ -1794,7 +2009,7 @@ async function researchWebsite(candidate) {
     hasSocial: false, hasBooking: false, copyrightYear: null,
     title: "", description: "", emailFound: null, pagesChecked: [],
     pageTypes: [], headings: [], offerings: [], snippets: [],
-    socialLinks: [], phoneFound: "", openingHours: "",
+    socialLinks: [], phoneFound: "", openingHours: "", tech: null,
   };
   if (!candidate.website) {
     checks.signals = buildResearchSignals(candidate, checks);
@@ -1882,6 +2097,7 @@ async function researchWebsite(candidate) {
     const found = extractEmail(page.html, page.url);
     if (found) { checks.emailFound = found; break; }
   }
+  checks.tech = techSignalsFromPage(home, allHtml);
   checks.signals = buildResearchSignals(candidate, checks);
   return checks;
 }
@@ -2314,6 +2530,10 @@ function signalTokens(b, signals) {
     ...(signals.offerings || []), ...(signals.headings || []),
     signals.location && signals.location.street,
     signals.opening_hours,
+    signals.register && signals.register.rating
+      ? "hygiene rating " + signals.register.rating : "",
+    signals.register && signals.register.local_authority,
+    signals.tech && (signals.tech.platform_hints || []).join(" "),
     ...(signals.social_present || []),
   ].filter(Boolean);
   return uniqueClean(values.flatMap((v) =>
@@ -2720,6 +2940,251 @@ async function composeDraft(env, b, user, settings, lessons = [],
   }
 }
 
+
+// ---------- source adapters: Overture cache + official registers ----------
+//
+// Overture places ship as GeoParquet on S3/Azure; there is no free
+// live query API a Worker can call, and DuckDB range-reads do not
+// fit a Worker request. So Overture data is prepared offline by
+// scripts/overture-import.py and pushed into overture_cache by the
+// owner import endpoint. Research uses cached rows when present;
+// otherwise it queues the city/niche and says so plainly. It never
+// fakes Overture results.
+
+function normalizeCandidate(raw, sourceLabel) {
+  const website = cleanText(raw.website || "", 300);
+  const email = cleanEmail(raw.email || "");
+  return {
+    source: sourceLabel,
+    sources: [sourceLabel],
+    sourceId: cleanText(raw.sourceId || raw.overture_id || raw.id || "", 120),
+    name: cleanText(raw.name || "", 160),
+    website: website && !/^https?:\/\//i.test(website)
+      ? "https://" + website : website,
+    email: validEmail(email) ? email : "",
+    phone: cleanText(raw.phone || "", 60),
+    address: cleanText(raw.address || "", 250),
+    city: cleanText(raw.city || "", 120),
+    postcode: cleanText(raw.postcode || "", 30),
+    brand: cleanText(raw.brand || "", 120),
+    openingHours: cleanText(raw.openingHours || raw.opening_hours || "", 160),
+    street: cleanText(raw.street ||
+      String(raw.address || "").split(",")[0].trim(), 160),
+    cuisine: cleanText(raw.cuisine || "", 120),
+    speciality: cleanText(raw.speciality || "", 120),
+    listingType: cleanText(raw.listingType || "", 80),
+    categories: Array.isArray(raw.categories)
+      ? raw.categories.map((c) => cleanText(c, 80)).filter(Boolean).slice(0, 8)
+      : [],
+    confidenceValue: Number.isFinite(Number(raw.confidence))
+      ? Number(raw.confidence) : null,
+    register: raw.register || null,
+  };
+}
+
+async function overtureCacheCandidates(db, { nicheLabel, ownNiche, city, limit }) {
+  const { results } = await db.prepare(
+    `SELECT * FROM overture_cache
+     WHERE lower(city) = lower(?) AND (lower(niche) = lower(?) OR niche = '')
+     ORDER BY confidence DESC LIMIT ?`
+  ).bind(city, nicheLabel, Math.min(limit, 200)).all();
+  const wanted = overtureCategoriesFor(nicheLabel, ownNiche);
+  return results.filter((row) => {
+    if (row.niche && row.niche.toLowerCase() === nicheLabel.toLowerCase()) {
+      return true;
+    }
+    let cats = [];
+    try { cats = JSON.parse(row.categories || "[]"); } catch {}
+    const hay = cats.join(" ").toLowerCase();
+    return wanted.some((w) => hay.includes(w));
+  }).map((row) => {
+    let cats = [];
+    try { cats = JSON.parse(row.categories || "[]"); } catch {}
+    return normalizeCandidate({
+      sourceId: row.overture_id || row.id, name: row.name,
+      website: row.website, email: row.email, phone: row.phone,
+      address: row.address, city: row.city, postcode: row.postcode,
+      brand: row.brand, categories: cats, confidence: row.confidence,
+    }, "Overture Maps");
+  });
+}
+
+async function queueOverturePrep(db, user, { nicheLabel, ownNiche, city, country }) {
+  const existing = await db.prepare(
+    `SELECT id FROM research_queue
+     WHERE lower(niche) = lower(?) AND lower(city) = lower(?)
+       AND source = 'Overture Maps' AND status = 'queued' LIMIT 1`
+  ).bind(nicheLabel, city).first();
+  if (existing) return existing.id;
+  const id = crypto.randomUUID();
+  const now = nowIso();
+  await db.prepare(
+    `INSERT INTO research_queue
+       (id, niche, own_niche, city, country, source, requested_by,
+        status, note, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, 'Overture Maps', ?, 'queued', ?, ?, ?)`
+  ).bind(id, nicheLabel, ownNiche || "", city, country, user.id,
+         "Waiting for Overture places import for this city/niche.",
+         now, now).run();
+  return id;
+}
+
+// Owner-only import of normalized Overture JSON prepared offline
+// by scripts/overture-import.py. Validated + capped; upserts by
+// overture_id so re-imports refresh instead of duplicating.
+async function handleOvertureImport(db, user, request) {
+  if (!isOwner(user)) return fail(403, "Only the owner can import Overture data.");
+  const body = await readBody(request);
+  if (!body || !Array.isArray(body.places)) {
+    return fail(400, "Please send { places: [...] } from the Overture import script.");
+  }
+  if (body.places.length > 1000) {
+    return fail(400, "Import at most 1,000 places at a time.");
+  }
+  const nicheLabel = cleanText(body.niche, 80);
+  const city = cleanText(body.city, 120);
+  const country = cleanText(body.country, 120);
+  let imported = 0, skipped = 0;
+  const now = nowIso();
+  for (const raw of body.places) {
+    const c = normalizeCandidate(raw || {}, "Overture Maps");
+    if (!c.name) { skipped++; continue; }
+    const id = crypto.randomUUID();
+    await db.prepare(
+      `INSERT INTO overture_cache
+         (id, overture_id, niche, categories, name, website, email,
+          phone, address, city, country, postcode, brand, confidence,
+          raw, imported_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(overture_id) WHERE overture_id <> '' DO UPDATE SET
+         niche = excluded.niche, categories = excluded.categories,
+         name = excluded.name, website = excluded.website,
+         email = excluded.email, phone = excluded.phone,
+         address = excluded.address, city = excluded.city,
+         country = excluded.country, postcode = excluded.postcode,
+         brand = excluded.brand, confidence = excluded.confidence,
+         raw = excluded.raw, updated_at = excluded.updated_at`
+    ).bind(id, c.sourceId, cleanText(raw.niche || nicheLabel, 80),
+           JSON.stringify(c.categories), c.name, c.website, c.email,
+           c.phone, c.address, c.city || city,
+           cleanText(raw.country || country, 120), c.postcode, c.brand,
+           c.confidenceValue,
+           JSON.stringify(raw).slice(0, 4000), user.id, now, now).run();
+    imported++;
+  }
+  if (imported && city && nicheLabel) {
+    await db.prepare(
+      `UPDATE research_queue SET status = 'ready', updated_at = ?
+       WHERE lower(city) = lower(?) AND lower(niche) = lower(?)
+         AND status = 'queued'`
+    ).bind(now, city, nicheLabel).run();
+  }
+  return json({ ok: true, imported, skipped,
+    message: `Imported ${imported} Overture place(s)` +
+      (skipped ? `, skipped ${skipped} without a name.` : ".") });
+}
+
+// Official registers adapter. Live today: UK Food Standards
+// Agency FHRS (free, no key) for food niches in the UK. Other
+// registers plug in here later; nothing is faked meanwhile.
+const FHRS_NICHE_TYPES = {
+  "Restaurants": ["restaurant", "takeaway"],
+  "Cafés": ["restaurant", "cafe", "takeaway"],
+  "Bakeries": ["retailers - other", "takeaway", "restaurant"],
+  "Caterers": ["mobile caterer", "restaurant", "takeaway"],
+  "Hotels": ["hotel"],
+};
+const UK_COUNTRIES = ["uk", "united kingdom", "england", "scotland",
+  "wales", "northern ireland", "great britain", "gb"];
+
+function registerApplies(nicheLabel, ownNiche, country) {
+  if (ownNiche || !FHRS_NICHE_TYPES[nicheLabel]) return false;
+  const c = normKey(country || "");
+  return !c || UK_COUNTRIES.includes(c);
+}
+
+async function fetchRegisterCandidates({ nicheLabel, city, limit }) {
+  const url = "https://api.ratings.food.gov.uk/Establishments" +
+    "?address=" + encodeURIComponent(city) +
+    "&pageSize=" + Math.min(Math.max(limit, 20), 100) + "&pageNumber=1";
+  const res = await fetchWithTimeout(url, {
+    headers: { "x-api-version": "2", Accept: "application/json",
+               "User-Agent": SOURCE_UA },
+  }, 10000);
+  if (!res.ok) throw new Error("register_failed");
+  const data = await res.json().catch(() => null);
+  const rows = data && Array.isArray(data.establishments)
+    ? data.establishments : null;
+  if (!rows) throw new Error("register_failed");
+  const types = FHRS_NICHE_TYPES[nicheLabel] || [];
+  return rows.filter((e) => {
+    const type = String(e.BusinessType || "").toLowerCase();
+    return types.some((t) => type.includes(t));
+  }).slice(0, limit).map((e) => {
+    const address = [e.AddressLine1, e.AddressLine2, e.AddressLine3,
+      e.AddressLine4].filter(Boolean).join(", ");
+    return normalizeCandidate({
+      sourceId: "fhrs:" + (e.FHRSID || ""),
+      name: e.BusinessName || "",
+      address, city: e.AddressLine3 || e.AddressLine4 || city,
+      postcode: e.PostCode || "",
+      listingType: e.BusinessType || "",
+      register: {
+        kind: "UK Food Standards Agency hygiene rating",
+        rating: cleanText(e.RatingValue, 20),
+        rating_date: cleanText(String(e.RatingDate || "").slice(0, 10), 20),
+        local_authority: cleanText(e.LocalAuthorityName, 120),
+        business_type: cleanText(e.BusinessType, 120),
+        postcode: cleanText(e.PostCode, 30),
+        fhrs_id: e.FHRSID || null,
+      },
+    }, "Official registers");
+  });
+}
+
+// Merge candidates from several sources: same business found in
+// two sources becomes one candidate with both labels, keeping the
+// richest fields (website/email/phone/register proof).
+function mergeCandidates(list) {
+  const byKey = new Map();
+  const order = [];
+  for (const c of list) {
+    const domain = domainOf(c.website);
+    const keys = [
+      domain ? "domain:" + domain : "",
+      "name:" + normKey(c.name) + "|" + normKey(c.city),
+      c.postcode ? "name:" + normKey(c.name) + "|" +
+        normKey(c.postcode).replace(/ /g, "") : "",
+    ].filter(Boolean);
+    let existing = null;
+    for (const k of keys) if (byKey.has(k)) { existing = byKey.get(k); break; }
+    if (!existing) {
+      const copy = { ...c, sources: [...(c.sources || [c.source])] };
+      for (const k of keys) byKey.set(k, copy);
+      order.push(copy);
+      continue;
+    }
+    for (const field of ["website", "email", "phone", "address",
+                         "postcode", "brand", "openingHours", "street",
+                         "cuisine", "speciality", "listingType"]) {
+      if (!existing[field] && c[field]) existing[field] = c[field];
+    }
+    if (!existing.register && c.register) existing.register = c.register;
+    if (c.confidenceValue != null &&
+        (existing.confidenceValue == null ||
+         c.confidenceValue > existing.confidenceValue)) {
+      existing.confidenceValue = c.confidenceValue;
+    }
+    existing.categories = uniqueClean(
+      [...(existing.categories || []), ...(c.categories || [])], 8, 80);
+    for (const label of c.sources || [c.source]) {
+      if (!existing.sources.includes(label)) existing.sources.push(label);
+    }
+    for (const k of keys) byKey.set(k, existing);
+  }
+  return order;
+}
+
 // ---------- research run ----------
 
 const EXCLUSION_LABELS = {
@@ -2734,15 +3199,19 @@ async function runResearch(db, env, user, input) {
   const niche = input.ownNiche ? null : nicheByName(input.niche);
   const nicheLabel = input.ownNiche || niche.name;
   const batch = Math.min(input.count, RESEARCH_MAX_PER_RUN);
+  const sources = (input.sources && input.sources.length)
+    ? input.sources : RESEARCH_SOURCE_IDS;
+  const sourceLabels = sources.map((id) => RESEARCH_SOURCES[id]);
   const runId = crypto.randomUUID();
   const now = nowIso();
   await db.prepare(
     `INSERT INTO research_runs
        (id, created_by, niche, own_niche, city, country, requested_count,
-        need_filter, source, status, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?)`
+        need_filter, source, sources, status, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?)`
   ).bind(runId, user.id, nicheLabel, input.ownNiche || "", input.city,
-         input.country, input.count, input.need, SOURCE_NAME, now).run();
+         input.country, input.count, input.need,
+         sourceLabels.join(" + "), JSON.stringify(sources), now).run();
 
   const failRun = async (message) => {
     await db.prepare(
@@ -2752,20 +3221,98 @@ async function runResearch(db, env, user, input) {
     return { error: message };
   };
 
-  let candidates;
-  try {
-    candidates = await fetchBusinessesFromSource({
-      niche, ownNiche: input.ownNiche, city: input.city,
-      country: input.country, limit: Math.min(batch * 4, 200),
-    });
-  } catch (err) {
-    if (err && err.message === "city_not_found") {
+  // Gather from every selected source, then merge/dedupe. One
+  // source failing does not sink the run if another answered.
+  const limit = Math.min(batch * 4, 200);
+  const gathered = [];
+  const sourceCounts = {};
+  const sourceNotes = [];
+  let osmError = null;
+
+  if (sources.includes("overture")) {
+    try {
+      const rows = await overtureCacheCandidates(db, {
+        nicheLabel, ownNiche: input.ownNiche, city: input.city, limit });
+      sourceCounts["Overture Maps"] = rows.length;
+      gathered.push(...rows);
+      if (!rows.length) {
+        await queueOverturePrep(db, user, {
+          nicheLabel, ownNiche: input.ownNiche,
+          city: input.city, country: input.country });
+        sourceNotes.push(
+          `Overture data for ${input.city} (${nicheLabel}) is being prepared; ` +
+          "results below are from the other selected sources for now.");
+      }
+    } catch {
+      sourceCounts["Overture Maps"] = 0;
+      sourceNotes.push("Overture cache could not be read this run.");
+    }
+  }
+  if (sources.includes("openstreetmap")) {
+    try {
+      const rows = await fetchBusinessesFromSource({
+        niche, ownNiche: input.ownNiche, city: input.city,
+        country: input.country, limit,
+      });
+      sourceCounts["OpenStreetMap"] = rows.length;
+      gathered.push(...rows);
+    } catch (err) {
+      osmError = err;
+      sourceCounts["OpenStreetMap"] = 0;
+      sourceNotes.push("OpenStreetMap data source was busy this run.");
+    }
+  }
+  if (sources.includes("registers")) {
+    if (registerApplies(nicheLabel, input.ownNiche, input.country)) {
+      try {
+        const rows = await fetchRegisterCandidates({
+          nicheLabel, city: input.city, limit });
+        sourceCounts["Official registers"] = rows.length;
+        gathered.push(...rows);
+        if (!rows.length) {
+          sourceNotes.push(
+            "UK Food Standards Agency register returned no matching " +
+            "establishments for this search.");
+        }
+      } catch {
+        sourceCounts["Official registers"] = 0;
+        sourceNotes.push(
+          "Official register (UK Food Standards Agency) could not be " +
+          "reached this run; skipped.");
+      }
+    } else {
+      sourceCounts["Official registers"] = 0;
+      sourceNotes.push(
+        "Official registers: UK Food Standards Agency covers food " +
+        "niches in the UK; more registers are coming. Nothing was " +
+        "added from registers for this search.");
+    }
+  }
+
+  const candidates = mergeCandidates(gathered);
+  if (!candidates.length) {
+    if (osmError && osmError.message === "city_not_found") {
       return failRun(`We could not find "${input.city}" on the map. ` +
         "Please check the city name and try again.");
     }
-    return failRun("The free business data source is busy right now. " +
-      "Nothing was saved. Please try again in a few minutes, " +
-      "or try a smaller city.");
+    if (osmError && sources.includes("openstreetmap")) {
+      return failRun("The free business data source is busy right now. " +
+        "Nothing was saved. Please try again in a few minutes, " +
+        "or try a smaller city.");
+    }
+    // Honest empty run (e.g. Overture-only before import): save
+    // the run with notes instead of faking results or erroring.
+    await db.prepare(
+      `UPDATE research_runs
+       SET status = 'done', processed_count = 0, found_count = 0,
+           kept_count = 0, excluded_count = 0, excluded_reasons = '{}',
+           source_counts = ?, source_notes = ?, completed_at = ?
+       WHERE id = ?`
+    ).bind(JSON.stringify(sourceCounts), JSON.stringify(sourceNotes),
+           nowIso(), runId).run();
+    const emptyRun = await db.prepare(
+      "SELECT * FROM research_runs WHERE id = ?").bind(runId).first();
+    return { run: publicRun(emptyRun), savedIds: [] };
   }
 
   // Team-wide dedupe + permanent stop list.
@@ -2845,7 +3392,9 @@ async function runResearch(db, env, user, input) {
         emailSnippet = checks.emailFound.snippet;
       } else if (c.email) {
         email = c.email;
-        emailSource = `From the ${SOURCE_NAME} open-data listing`;
+        emailSource = "From the " +
+          (c.sources || [c.source || SOURCE_NAME]).join(" + ") +
+          " open-data listing";
         emailSnippet = "Listed as the public email in the open-data listing.";
       }
       if (email && stopEmails.has(email)) { exclude("do_not_contact"); continue; }
@@ -2866,6 +3415,10 @@ async function runResearch(db, env, user, input) {
       const { proof, page } = proofFor(problemId, c, checks, checkedAt);
       const { score, reasons } = scoreBusiness({
         label, problemId, hasEmail: !!email, confidence, checkFirst });
+      if (email) {
+        checks.emailMx = await emailMxSignal(email);
+        checks.signals = buildResearchSignals(c, checks);
+      }
       kept.push({
         candidate: c, checks, checkedAt, problemId, label, confidence,
         checkFirst, checkFirstReason, proof, proofPage: page,
@@ -2903,12 +3456,14 @@ async function runResearch(db, env, user, input) {
             problem_id, problem_title, problem_proof, proof_page, checked_at,
             score, score_reasons, confidence, check_first, check_first_reason,
             checks, research_signals, website_title, website_description, status,
-            created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?)`
+            sources, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?, ?)`
       ).bind(businessId, runId, user.id, c.businessKey, nicheLabel, c.name,
         c.city || input.city, input.country, c.address, c.phone, c.website,
         c.domain, item.email, item.emailSource, item.emailPage,
-        item.emailSnippet, SOURCE_NAME, c.sourceId, item.label,
+        item.emailSnippet,
+        (c.sources || [c.source || SOURCE_NAME]).join(" + "),
+        c.sourceId, item.label,
         item.problemId, ideaById(item.problemId).title, item.proof,
         item.proofPage, item.checkedAt, item.score,
         JSON.stringify(item.reasons), item.confidence,
@@ -2924,7 +3479,9 @@ async function runResearch(db, env, user, input) {
           pagesChecked: item.checks.pagesChecked,
         }),
         JSON.stringify(draftInput.signals),
-        item.checks.title, item.checks.description, now, now).run();
+        item.checks.title, item.checks.description,
+        (c.sources || [c.source || SOURCE_NAME]).join(" + "),
+        now, now).run();
     } catch (err) {
       if (/unique|constraint/i.test(String(err && err.message))) {
         exclude("duplicate"); continue;
@@ -2949,10 +3506,11 @@ async function runResearch(db, env, user, input) {
     `UPDATE research_runs
      SET status = 'done', processed_count = ?, found_count = ?,
          kept_count = ?, excluded_count = ?, excluded_reasons = ?,
-         completed_at = ?
+         source_counts = ?, source_notes = ?, completed_at = ?
      WHERE id = ?`
   ).bind(processed, candidates.length, saved.length, excludedCount,
-         JSON.stringify(excluded), nowIso(), runId).run();
+         JSON.stringify(excluded), JSON.stringify(sourceCounts),
+         JSON.stringify(sourceNotes), nowIso(), runId).run();
 
   const run = await db.prepare(
     "SELECT * FROM research_runs WHERE id = ?").bind(runId).first();
@@ -2961,14 +3519,19 @@ async function runResearch(db, env, user, input) {
 
 function publicRun(row) {
   if (!row) return null;
-  let reasons = {};
+  let reasons = {}, sourceCounts = {}, sourceNotes = [], runSources = [];
   try { reasons = JSON.parse(row.excluded_reasons || "{}"); } catch {}
+  try { sourceCounts = JSON.parse(row.source_counts || "{}"); } catch {}
+  try { sourceNotes = JSON.parse(row.source_notes || "[]"); } catch {}
+  try { runSources = JSON.parse(row.sources || "[]"); } catch {}
   return {
     id: row.id, niche: row.niche, own_niche: row.own_niche,
     city: row.city, country: row.country,
     requested_count: row.requested_count,
     processed_count: row.processed_count,
     need_filter: row.need_filter, source: row.source,
+    sources: runSources, source_counts: sourceCounts,
+    source_notes: sourceNotes,
     status: row.status, found_count: row.found_count,
     kept_count: row.kept_count, excluded_count: row.excluded_count,
     excluded_reasons: reasons,
@@ -3007,7 +3570,10 @@ function publicBusiness(row, user) {
     email_source: row.email_source,
     email_proof_page: row.email_proof_page,
     email_proof_snippet: row.email_proof_snippet,
-    source: row.source, label: row.label,
+    source: row.source,
+    sources: row.sources
+      ? row.sources.split(" + ").filter(Boolean) : [row.source],
+    label: row.label,
     problem_id: row.problem_id, problem_title: row.problem_title,
     problem_proof: row.problem_proof, proof_page: row.proof_page,
     checked_at: row.checked_at, score: row.score,
@@ -3091,8 +3657,18 @@ async function handleResearchRun(db, env, user, request) {
   if (!RESEARCH_NEEDS.includes(need)) {
     return fail(400, "Please choose a need filter from the list.");
   }
+  let sources = RESEARCH_SOURCE_IDS;
+  if (body.sources !== undefined) {
+    if (!Array.isArray(body.sources) || !body.sources.length ||
+        body.sources.some((x) => !RESEARCH_SOURCE_IDS.includes(x))) {
+      return fail(400,
+        "Please tick at least one research source: Overture Maps, " +
+        "OpenStreetMap, or Official registers.");
+    }
+    sources = [...new Set(body.sources)];
+  }
   const result = await runResearch(db, env, user,
-    { niche: nicheName, ownNiche, city, country, count, need });
+    { niche: nicheName, ownNiche, city, country, count, need, sources });
   if (result.error) return fail(502, result.error);
   const listing = await listBusinesses(db, user);
   return json({ ok: true, run: result.run, ...listing });
@@ -4555,7 +5131,8 @@ async function handleApi(request, env, url) {
     return json({ ok: true, app: "resultora", step: "complete",
       realSendingDefault: false, gmailSetup: !!googleConfig(env),
       aiSetup: !!(env.AI && typeof env.AI.run === "function"),
-      researchSource: SOURCE_NAME });
+      researchSource: SOURCE_NAME,
+      researchSources: Object.values(RESEARCH_SOURCES) });
   }
   if (!env.DB) {
     return fail(503, "Resultora's database is not connected yet. Owner: deploy with the D1 database bound as DB.");
@@ -4582,6 +5159,7 @@ async function handleApi(request, env, url) {
     ["/api/me", "/api/team", "/api/gmail-accounts", "/api/do-not-contact", "/api/settings",
      "/api/gmail/connect", "/api/gmail/callback",
      "/api/ideas", "/api/businesses", "/api/research/run",
+     "/api/overture/import",
      "/api/dashboard", "/api/reports", "/api/follow-ups",
      "/api/replies", "/api/replies/check", "/api/free-check",
      "/api/test-ai", "/api/feedback", "/api/lessons",
@@ -4631,6 +5209,7 @@ async function handleApi(request, env, url) {
   // two members never email the same business); drafts,
   // follow-ups, replies and Gmails belong to their creator.
   const approvedPaths = ["/api/ideas", "/api/businesses", "/api/research/run",
+    "/api/overture/import",
     "/api/dashboard", "/api/reports", "/api/follow-ups", "/api/replies",
     "/api/replies/check", "/api/free-check", "/api/test-ai",
     "/api/feedback", "/api/lessons"];
@@ -4747,6 +5326,9 @@ async function handleApi(request, env, url) {
     }
     if (path === "/api/research/run" && method === "POST") {
       return handleResearchRun(db, env, user, request);
+    }
+    if (path === "/api/overture/import" && method === "POST") {
+      return handleOvertureImport(db, user, request);
     }
     const draftAction = path.match(/^\/api\/drafts\/([^/]+)(?:\/(approve|reject|send|regenerate))?$/);
     if (draftAction) {

@@ -107,20 +107,68 @@ owner-set temporary password covers forgotten passwords.
 
 ## Business research + approval queue
 
-**Source honesty:** businesses come from **OpenStreetMap** free open
-data for now (Nominatim finds the city, one Overpass request per run
-finds the businesses). Overture Maps places are published as large
-GeoParquet files on S3/Azure and are normally queried with
-DuckDB/Athena — there is no free live query API, and that does not
-fit inside a Cloudflare Worker request, so the **Overture pipeline
-(offline extract into D1) is the next step**. The source is labelled
-on every business and run. Lists are **never** copied from Google
-Maps, Yelp, LinkedIn or Facebook.
+**Source honesty:** tick any mix of three research sources on the
+Businesses page (all on by default; at least one is required).
+Results are merged and deduped across sources (website domain, or
+name+city/postcode); each business and run shows which source(s)
+found it, the run summary counts found per source, and plain-English
+notes explain anything skipped or still being prepared. Lists are
+**never** copied from Google Maps, Yelp, LinkedIn or Facebook.
+
+- **OpenStreetMap** — connected and live (Nominatim finds the city,
+  Overpass mirrors find the businesses).
+- **Overture Maps** — places ship as GeoParquet on S3/Azure with no
+  free live query API a Worker can call, so Overture data is
+  prepared offline and cached in D1 (`overture_cache`). Research
+  uses cached rows for that city/niche when present. If none are
+  cached yet, the run queues the city/niche in `research_queue`
+  and tells the user plainly that Overture data is being prepared
+  while other selected sources show now — it never fakes Overture
+  results. To populate the cache, the parent/owner runs
+  `scripts/overture-import.py` (free `overturemaps` CLI, no keys):
+  download a city bbox, filter to the niche, then push the
+  normalized JSON to the owner-only `POST /api/overture/import`
+  endpoint (validated, max 1,000 places per push, upserts by
+  Overture ID). Example for London restaurants:
+
+      python3 -m venv .venv && .venv/bin/pip install overturemaps
+      .venv/bin/python scripts/overture-import.py \
+          --bbox=-0.25,51.45,-0.02,51.58 --niche Restaurants \
+          --city London --country "United Kingdom" \
+          --out london-restaurants.json
+      RESULTORA_COOKIE='resultora_session=...' \
+      .venv/bin/python scripts/overture-import.py \
+          --push london-restaurants.json \
+          --url https://resultora.christfame.workers.dev
+
+  The session cookie comes from the owner's logged-in browser;
+  never commit or share it. Category mapping for all 53 niches is
+  best-effort substring matching on Overture categories.
+- **Official registers** — connected: the UK Food Standards
+  Agency FHRS API (free, no key, `x-api-version: 2`) for food
+  niches (restaurants, cafés, bakeries, caterers, hotels) in the
+  UK. Hygiene rating, rating date, local authority, business type
+  and postcode become proven signals; register rows merge with
+  matching businesses by name+city/postcode or join as candidates
+  labelled "Official registers". Other registers plug into the
+  same adapter later; the app says "more registers coming" and
+  fakes nothing meanwhile. Register failure skips with a note.
+
+Extra free research tools run on every kept business: an **email
+domain MX check** via Cloudflare DNS-over-HTTPS (proves the domain
+accepts mail routing, never that a mailbox exists) and **website
+tech signals** from the fetched HTML/headers — HTTPS or not,
+measured homepage weight/response time, platform hints
+(WordPress/Wix/Shopify/Squarespace/Webflow), analytics presence
+(Google Analytics/Meta Pixel/Hotjar), and local-business schema
+markup. These show in "What Resultora noticed" and drafts may use
+them only as proven signals.
 
 How a run works:
 
 1. Pick one of the **53 niches** (grouped) or write **your own
-   niche**, a city and country, how many businesses
+   niche**, a city and country, tick **research sources**
+   (Overture Maps / OpenStreetMap / Official registers), how many businesses
    (5/10/20/50/100/500/1,000), and an optional need filter
    (no website / not phone-friendly / outdated / no social links).
    **One run researches up to 50 businesses** (Worker time limits);
@@ -221,8 +269,13 @@ Follow-ups. `GET /api/health` reports `step: "complete"`,
 `gmailSetup`, `aiSetup`, and `researchSource`.
 
 **Honest limits:** OpenStreetMap coverage varies by city and niche —
-some niches (e.g. authors, backflow testing) are thin in OSM and
-may return few or no businesses until the Overture pipeline lands.
+some niches (e.g. authors, backflow testing) are thin in OSM.
+Overture coverage depends on which cities/niches have been
+imported into the cache; until then those runs queue preparation
+and rely on the other sources. FHRS covers UK food businesses
+only. MX checks prove domain mail routing, not a real mailbox;
+platform hints are hints from page markup, and page weight/time
+are what this check measured, not a lab speed score.
 Website checks read the homepage and up to four useful linked
 same-site pages, so "no booking/social/contact" means "not found
 on the pages checked" (the proof and signals say exactly that).
@@ -427,8 +480,8 @@ node tests/check.mjs
 
 ## Not built yet / honest limits
 
-- The Overture Maps pipeline (offline extract into D1) to replace
-  or supplement OpenStreetMap research.
+- More official registers beyond UK FHRS, and Overture imports
+  for more cities/niches as the team expands.
 - Google verification (removes the unverified-app warning;
   `gmail.readonly` may need a security assessment).
 - Live Gmail sending/reply reading is tested locally with mocked

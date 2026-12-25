@@ -46,7 +46,8 @@
     freeCheck: null, testAi: null, busyAction: null, busyDraft: null,
     busyResearch: false,
     researchForm: { niche: "Restaurants", own_niche: "", city: "",
-                    country: "", count: 10, need: "any" },
+                    country: "", count: 10, need: "any",
+                    sources: ["overture", "openstreetmap", "registers"] },
     page: "dashboard",
     authMode: "login", // or "signup"
     message: null,     // {kind: good|warn|error, text}
@@ -660,6 +661,14 @@
       (reasons.length
         ? '<p class="muted">Left out because — ' + esc(reasons.join("; ")) + ".</p>"
         : "") +
+      (run.source_counts && Object.keys(run.source_counts).length
+        ? '<p class="muted">Found per source — ' + esc(Object.keys(run.source_counts)
+            .map(function (k) { return k + ": " + run.source_counts[k]; })
+            .join(" · ")) + " (before merging duplicates).</p>"
+        : "") +
+      ((run.source_notes || []).map(function (note) {
+        return '<div class="notice warn" role="status">' + esc(note) + "</div>";
+      }).join("")) +
       (run.batch_note ? '<p class="muted">' + esc(run.batch_note) + "</p>" : "") +
       (run.error ? '<p class="muted">' + esc(run.error) + "</p>" : "") +
       "</section>";
@@ -801,7 +810,10 @@
       ' <span class="badge">score ' + b.score + "</span>" +
       (b.check_first ? ' <span class="badge red">Check first</span>' : "") +
       ' <span class="badge">' + esc(b.niche) + "</span>" +
-      ' <span class="badge">source: ' + esc(b.source) + "</span></p>" +
+      (b.sources && b.sources.length ? b.sources : [b.source])
+        .map(function (src) {
+          return ' <span class="badge">source: ' + esc(src) + "</span>";
+        }).join("") + "</p>" +
       '<p class="muted">' + esc([b.address, b.city, b.country].filter(Boolean).join(", ")) +
       (b.phone ? " · " + esc(b.phone) : "") + "</p>" +
       (b.website
@@ -861,9 +873,8 @@
       "checks each one's own website, proves one real problem where it can, and writes " +
       "a unique draft for your approval. Nothing is sent until you approve it, choose your Gmail, and tap Send.</p>" +
       '<div class="notice warn" role="status"><strong>Where businesses come from:</strong> ' +
-      "free open data from <strong>OpenStreetMap</strong> for now. Overture Maps is the next " +
-      "pipeline step. We never copy lists from Google Maps, Yelp, LinkedIn or Facebook, " +
-      "and we never guess an email.</div>" +
+      "free open data and official registers you tick below. We never copy lists from " +
+      "Google Maps, Yelp, LinkedIn or Facebook, and we never guess an email.</div>" +
       '<section class="card"><h2>Start research</h2>' +
       '<form id="research-form">' +
       '<label for="research-niche">Niche</label>' +
@@ -883,6 +894,23 @@
       "Larger counts run in batches of 50 — run research again for the next batch.</p>" +
       '<label for="research-need">Need to look for</label>' +
       '<select id="research-need" name="need">' + needs + "</select>" +
+      "<fieldset><legend>Research sources</legend>" +
+      '<label class="check-row"><input type="checkbox" name="source_overture"' +
+        (f.sources.indexOf("overture") >= 0 ? " checked" : "") +
+        "> <strong>Overture Maps</strong></label>" +
+      '<p class="muted small">Open list of places with websites, phones and some emails. ' +
+      "Prepared city by city — if your city is not ready yet, Resultora queues it and " +
+      "shows the other sources now. It never fakes Overture results.</p>" +
+      '<label class="check-row"><input type="checkbox" name="source_openstreetmap"' +
+        (f.sources.indexOf("openstreetmap") >= 0 ? " checked" : "") +
+        "> <strong>OpenStreetMap</strong></label>" +
+      '<p class="muted small">Open map data. Connected and live now.</p>' +
+      '<label class="check-row"><input type="checkbox" name="source_registers"' +
+        (f.sources.indexOf("registers") >= 0 ? " checked" : "") +
+        "> <strong>Official registers</strong></label>" +
+      '<p class="muted small">Public lists such as food hygiene ratings. Connected: ' +
+      "UK Food Standards Agency for food niches in the UK. More registers coming.</p>" +
+      "</fieldset>" +
       '<button class="btn" type="submit" ' + (state.busyResearch ? "disabled" : "") + ">" +
       (state.busyResearch
         ? "Researching… checking each website, please wait"
@@ -1324,7 +1352,18 @@
         country: form.country.value.trim(),
         count: parseInt(form.count.value, 10),
         need: form.need.value,
+        sources: [
+          form.source_overture.checked ? "overture" : "",
+          form.source_openstreetmap.checked ? "openstreetmap" : "",
+          form.source_registers.checked ? "registers" : "",
+        ].filter(Boolean),
       };
+      if (!state.researchForm.sources.length) {
+        setMessage("warn",
+          "Please tick at least one research source: Overture Maps, " +
+          "OpenStreetMap, or Official registers.");
+        render(); return;
+      }
       if (own && !state.researchForm.own_niche) {
         setMessage("warn", "Please write your own niche, or pick one from the list.");
         render(); return;
@@ -1343,6 +1382,7 @@
           country: state.researchForm.country,
           count: state.researchForm.count,
           need: state.researchForm.need,
+          sources: state.researchForm.sources,
         },
       }).then(function (data) {
         state.busyResearch = false;
@@ -1351,8 +1391,10 @@
         setMessage("good",
           "Research done: found " + data.run.found_count +
           ", kept " + data.run.kept_count +
-          ", left out " + data.run.excluded_count +
-          ". Review each draft below — nothing has been sent.");
+          ", left out " + data.run.excluded_count + "." +
+          ((data.run.source_notes || []).length
+            ? " " + data.run.source_notes.join(" ") : "") +
+          " Review each draft below — nothing has been sent.");
         render();
       }).catch(function (error) {
         state.busyResearch = false;

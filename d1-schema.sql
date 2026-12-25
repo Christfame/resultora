@@ -121,6 +121,9 @@ CREATE TABLE IF NOT EXISTS research_runs (
   processed_count INTEGER NOT NULL DEFAULT 0,
   need_filter TEXT NOT NULL DEFAULT 'any',
   source TEXT NOT NULL DEFAULT 'OpenStreetMap',
+  sources TEXT NOT NULL DEFAULT '',
+  source_counts TEXT NOT NULL DEFAULT '{}',
+  source_notes TEXT NOT NULL DEFAULT '[]',
   status TEXT NOT NULL DEFAULT 'running'
     CHECK (status IN ('running', 'done', 'failed')),
   found_count INTEGER NOT NULL DEFAULT 0,
@@ -168,6 +171,7 @@ CREATE TABLE IF NOT EXISTS businesses (
   website_title TEXT NOT NULL DEFAULT '',
   website_description TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT 'new',
+  sources TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -297,3 +301,46 @@ CREATE TABLE IF NOT EXISTS ai_lessons (
 CREATE UNIQUE INDEX IF NOT EXISTS sent_first_business_idx ON sent_emails (business_id) WHERE kind = 'first' AND status <> 'failed'`,;
 CREATE UNIQUE INDEX IF NOT EXISTS sent_followup_idx ON sent_emails (follow_up_id) WHERE kind = 'follow_up' AND status <> 'failed' AND follow_up_id IS NOT NULL`,;
 CREATE UNIQUE INDEX IF NOT EXISTS sent_reply_idx ON sent_emails (reply_id) WHERE kind = 'reply' AND status <> 'failed' AND reply_id IS NOT NULL`,;
+
+
+-- Multi-source research: Overture places prepared offline by
+-- scripts/overture-import.py and pushed by the owner import
+-- endpoint; research_queue records city/niche prep requests.
+CREATE TABLE IF NOT EXISTS overture_cache (
+  id TEXT PRIMARY KEY,
+  overture_id TEXT NOT NULL DEFAULT '',
+  niche TEXT NOT NULL DEFAULT '',
+  categories TEXT NOT NULL DEFAULT '[]',
+  name TEXT NOT NULL,
+  website TEXT NOT NULL DEFAULT '',
+  email TEXT NOT NULL DEFAULT '',
+  phone TEXT NOT NULL DEFAULT '',
+  address TEXT NOT NULL DEFAULT '',
+  city TEXT NOT NULL DEFAULT '',
+  country TEXT NOT NULL DEFAULT '',
+  postcode TEXT NOT NULL DEFAULT '',
+  brand TEXT NOT NULL DEFAULT '',
+  confidence REAL,
+  raw TEXT NOT NULL DEFAULT '{}',
+  imported_by TEXT REFERENCES users (id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS overture_cache_id_idx
+  ON overture_cache (overture_id) WHERE overture_id <> '';
+CREATE INDEX IF NOT EXISTS overture_cache_city_niche_idx
+  ON overture_cache (lower(city), lower(niche));
+CREATE TABLE IF NOT EXISTS research_queue (
+  id TEXT PRIMARY KEY,
+  niche TEXT NOT NULL,
+  own_niche TEXT NOT NULL DEFAULT '',
+  city TEXT NOT NULL,
+  country TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL DEFAULT 'Overture Maps',
+  requested_by TEXT REFERENCES users (id) ON DELETE SET NULL,
+  status TEXT NOT NULL DEFAULT 'queued'
+    CHECK (status IN ('queued', 'ready', 'done', 'failed')),
+  note TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);

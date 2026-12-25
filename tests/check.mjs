@@ -562,6 +562,10 @@ check("schema: research tables + dedupe index",
   schema.includes("CREATE TABLE IF NOT EXISTS drafts"));
 check("wrangler: optional AI binding documented",
   wrangler.includes("[ai]") && wrangler.includes('binding = "AI"'));
+check("schema/UI: overture cache/queue + source picker",
+  schema.includes("overture_cache") && schema.includes("research_queue") &&
+  app.includes("Overture Maps") && app.includes("Official registers") &&
+  app.includes("source_overture") && app.includes("Found per source"));
 check("schema/UI: signals + draft variants/quality + regenerate",
   schema.includes("research_signals") && schema.includes("variants_json") &&
   schema.includes("quality_score") && app.includes("What Resultora noticed") &&
@@ -631,6 +635,9 @@ const citySets = {
 const sitePages = {
   "alpha.example/": `<html><head><title>Alpha Eats Leeds</title>
     <meta name="description" content="We serve fresh Nigerian food in Leeds">
+    <link rel="stylesheet" href="/wp-content/themes/alpha/style.css">
+    <script src="https://www.googletagmanager.com/gtag/js?id=G-TEST"></script>
+    <script type="application/ld+json">{"@type":"Restaurant","name":"Alpha Eats"}</script>
     </head><body><h1>Alpha Eats</h1><h2>Fresh Nigerian food daily</h2>
     <p>Open Monday to Saturday 11am to 10pm. Call 0113 496 0001.</p>
     <a href="/menu">Menu</a><a href="/about">About us</a>
@@ -701,6 +708,33 @@ globalThis.fetch = async (input, init = {}) => {
     }
     return jsonRes({ elements: citySets[lastCity] || [] });
   }
+  if (url.startsWith("https://api.ratings.food.gov.uk/")) {
+    if (init.headers && init.headers["x-api-version"] !== "2") {
+      return jsonRes({ error: "missing version" }, 400);
+    }
+    const address = new URL(url).searchParams.get("address") || "";
+    if (address.includes("Leeds")) {
+      return jsonRes({ establishments: [{
+        FHRSID: 12345, BusinessName: "Alpha Eats",
+        BusinessType: "Restaurant/Cafe/Canteen",
+        RatingValue: "5", RatingDate: "2026-01-15T00:00:00",
+        LocalAuthorityName: "Leeds", PostCode: "LS1 1AA",
+        AddressLine1: "1 High Street", AddressLine3: "Leeds",
+      }, {
+        FHRSID: 999, BusinessName: "Leeds School Kitchen",
+        BusinessType: "School/college/university",
+        RatingValue: "4", RatingDate: "2026-01-01T00:00:00",
+        LocalAuthorityName: "Leeds", PostCode: "LS2 2BB",
+      }] });
+    }
+    return jsonRes({ establishments: [] });
+  }
+  if (url.startsWith("https://cloudflare-dns.com/dns-query")) {
+    const name = new URL(url).searchParams.get("name") || "";
+    if (name === "nomx.example") return jsonRes({ Answer: [] });
+    return jsonRes({ Answer: [
+      { name, type: 15, TTL: 300, data: "10 mail." + name + "." }] });
+  }
   const parsed = new URL(url);
   const page = sitePages[parsed.hostname + parsed.pathname];
   if (page) {
@@ -747,14 +781,17 @@ check("overpass fallback: private.coffee fails, maps.mail.ru answers",
   run.status === 200);
 check("bbox clamped to 0.18 degrees around city centre in query",
   lastOverpassQuery.includes("(53.62,-1.73,53.98,-1.37)"));
-check("run summary: found 8, kept 4, excluded 4 with reasons",
-  run.data.run.found_count === 8 && run.data.run.kept_count === 4 &&
-  run.data.run.excluded_count === 4 &&
-  run.data.run.excluded_reasons.duplicate === 1 &&
+check("run summary: found 7 after merge, kept 4, excluded 3 with reasons",
+  run.data.run.found_count === 7 && run.data.run.kept_count === 4 &&
+  run.data.run.excluded_count === 3 &&
   run.data.run.excluded_reasons.no_name === 1 &&
   run.data.run.excluded_reasons.do_not_contact === 1 &&
   run.data.run.excluded_reasons.no_contact === 1 &&
-  run.data.run.source === "OpenStreetMap");
+  run.data.run.source.includes("OpenStreetMap") &&
+  run.data.run.source_counts["OpenStreetMap"] === 8 &&
+  run.data.run.source_counts["Official registers"] === 1 &&
+  run.data.run.source_counts["Overture Maps"] === 0 &&
+  run.data.run.source_notes.some((n) => /Overture data for Leeds/.test(n)));
 const byName = Object.fromEntries(
   run.data.businesses.map((b) => [b.name, b]));
 const alpha = byName["Alpha Eats"], beta = byName["Beta Bites"],
@@ -799,6 +836,22 @@ check("deeper signals: offerings/headings/hours/phone/pages + noticed bullets",
   alpha.research_signals.pages_checked.length >= 4 &&
   alpha.noticed.some((x) => /Mentions:/.test(x)) &&
   alpha.noticed.some((x) => /not found on pages checked/i.test(x)));
+check("multi-source merge: Alpha found in OSM + register, deduped once",
+  alpha.sources.includes("OpenStreetMap") &&
+  alpha.sources.includes("Official registers") &&
+  run.data.businesses.filter((b) => b.name === "Alpha Eats").length === 1 &&
+  alpha.research_signals.register.rating === "5" &&
+  alpha.research_signals.register.local_authority === "Leeds" &&
+  alpha.noticed.some((x) => /Food hygiene rating 5\/5/.test(x)) &&
+  alpha.noticed.some((x) => /Found in: .*Official registers/.test(x)));
+check("tech + MX signals: WordPress/GA/schema/HTTPS/weight + MX found",
+  alpha.research_signals.tech.platform_hints.includes("WordPress") &&
+  alpha.research_signals.tech.analytics.includes("Google Analytics") &&
+  alpha.research_signals.tech.schema_local_business === true &&
+  alpha.research_signals.tech.https === true &&
+  alpha.research_signals.tech.page_weight_kb > 0 &&
+  alpha.research_signals.email_mx.has_mx === true &&
+  alpha.noticed.some((x) => /Email domain accepts mail/.test(x)));
 check("draft engine v2: 3 scored variants, personal subjects, why notes",
   alpha.draft.variants.length === 3 &&
   new Set(alpha.draft.variants.map((v) => v.angle)).size === 3 &&
@@ -1460,6 +1513,64 @@ check("session list shows current login",
 check("logout everywhere else works",
   (await call("/api/me/logout-everywhere",
     { method: "POST", cookie: relogin.cookie })).status === 200);
+
+// Multi-source research: validation, Overture queue/cache/import.
+check("source picker validation: empty/invalid sources refused",
+  (await call("/api/research/run", { method: "POST", cookie: relogin.cookie,
+    body: { niche: "Restaurants", city: "Leeds", count: 5,
+            sources: [] } })).status === 400 &&
+  (await call("/api/research/run", { method: "POST", cookie: relogin.cookie,
+    body: { niche: "Restaurants", city: "Leeds", count: 5,
+            sources: ["google"] } })).status === 400);
+const overtureOnly = await call("/api/research/run", { method: "POST",
+  cookie: relogin.cookie,
+  body: { niche: "Restaurants", city: "Sheffield",
+          country: "United Kingdom", count: 5, sources: ["overture"] } });
+check("Overture cache miss queues prep, honest empty run, no fake results",
+  overtureOnly.status === 200 &&
+  overtureOnly.data.run.found_count === 0 &&
+  overtureOnly.data.run.kept_count === 0 &&
+  overtureOnly.data.run.source_notes.some((n) =>
+    /Overture data for Sheffield.*being prepared/.test(n)));
+check("member cannot import Overture data (owner only)",
+  (await call("/api/overture/import", { method: "POST",
+    cookie: tempLogin.cookie,
+    body: { niche: "Restaurants", city: "London", places: [] } }))
+    .status === 403);
+const importRes = await call("/api/overture/import", { method: "POST",
+  cookie: relogin.cookie,
+  body: { niche: "Restaurants", city: "London",
+          country: "United Kingdom", places: [
+    { overture_id: "ov-camden-1", name: "Camden Jollof House",
+      categories: ["restaurant"], website: "https://camdenjollof.example/",
+      email: "hello@camdenjollof.example", phone: "020 7946 0958",
+      address: "214 Camden High Street", city: "London",
+      postcode: "NW1 8AF", confidence: 0.92 },
+    { overture_id: "ov-eats-1", name: "Overture Only Eats",
+      categories: ["restaurant"],
+      website: "https://overtureeats.example/",
+      email: "hi@overtureeats.example",
+      address: "9 Camden Road", city: "London", confidence: 0.88 },
+    { overture_id: "ov-noname", name: "", categories: ["restaurant"] },
+  ] } });
+check("owner Overture import: imported 2, skipped nameless 1",
+  importRes.status === 200 && importRes.data.imported === 2 &&
+  importRes.data.skipped === 1);
+const mergedRun = await call("/api/research/run", { method: "POST",
+  cookie: relogin.cookie,
+  body: { niche: "Restaurants", city: "London",
+          country: "United Kingdom", count: 10,
+          sources: ["overture", "openstreetmap"] } });
+const overtureEats = mergedRun.data.businesses
+  .find((b) => b.name === "Overture Only Eats");
+check("Overture cache hit + cross-source dedupe (2+1 found, merged to 2)",
+  mergedRun.status === 200 &&
+  mergedRun.data.run.source_counts["Overture Maps"] === 2 &&
+  mergedRun.data.run.source_counts["OpenStreetMap"] === 1 &&
+  mergedRun.data.run.found_count === 2 &&
+  !!overtureEats &&
+  overtureEats.sources.includes("Overture Maps") &&
+  overtureEats.email === "hi@overtureeats.example");
 
 // Scheduled handler runs without sending anything.
 const sentCountBeforeCron = google.sent.length;
